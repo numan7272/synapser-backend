@@ -1,49 +1,42 @@
-# scheduler.py
 from ortools.sat.python import cp_model
 from datetime import datetime, timedelta
-from models import Event, ScheduledSlot, TaskType # models.py enthält Event und ScheduledSlot
+from models import Event, ScheduledSlot, TaskType, TimePreference 
+from typing import List, Dict, Any
 
-# Definiert den Zeitrahmen des Tages in Minuten (0 bis 1440)
-# Start des Zeitfensters (00:00)
-DAY_START_MINUTE = 0 
-# Ende des Zeitfensters (23:59)
-DAY_END_MINUTE = 24 * 60 - 1 
+# Definiert den Zeitrahmen des Tages in Minuten
+DAY_START_MINUTE = 0  # 00:00 Uhr
+DAY_END_MINUTE = 24 * 60 - 1  # 23:59 Uhr (1439 Minuten)
 
-# Konstante für die Zeiteinheit
-MINUTE_INTERVAL = 1
-
-# Dictionary zur Speicherung der Variablen für die spätere Extraktion
-event_variables = {}
-
-def generate_optimized_schedule(events: list[Event]) -> list:
+def generate_optimized_schedule(events: List[Event]) -> List:
     """
-    Erstellt ein OR-Tools Constraint Programming Modell und definiert die
-    Variablen für jede Aufgabe.
+    Erstellt ein OR-Tools Constraint Programming Modell, implementiert Harte 
+    Constraints und generiert einen zulässigen (feasiblen) Zeitplan.
     """
-    model = cp_model.CpModel()
     
-    # Liste für die Intervall-Variablen (wichtig für den NoOverlap-Constraint in Feature 03)
-    intervals = 
+    # ----------------------------------------------------
+    # 1. INITIALISIERUNG DES MODELLS UND DER VARIABLEN-LISTEN
+    # ----------------------------------------------------
+    model = cp_model.CpModel()
+    intervals =          # Liste zur Speicherung aller Intervall-Variablen
+    event_variables = {}    # Dictionary zur Speicherung der CSP-Variablen pro Event-ID
 
-    # ----- 1. DEFINITION DER VARIABLEN FÜR JEDES EVENT -----
+    # Schleife zur Erstellung der Variablen für jedes Ereignis
     for event in events:
         
-        # Startzeit-Variable: Kann zwischen DAY_START und DAY_END liegen.
+        # Startzeit-Variable (Kann überall im Tagesrahmen liegen)
         start = model.NewIntVar(
             DAY_START_MINUTE, 
             DAY_END_MINUTE, 
             f'start_{event.id}'
         )
         
-        # Endzeit-Variable: Kann zwischen DAY_START und DAY_END liegen.
-        # Wichtig: Die Endzeit muss größer oder gleich der Startzeit sein.
+        # Endzeit-Variable (Kann überall im Tagesrahmen liegen)
         end = model.NewIntVar(
             DAY_START_MINUTE, 
             DAY_END_MINUTE, 
             f'end_{event.id}'
         )
         
-        # Dauer-Variable (konstant in Phase 1)
         duration = event.duration_minutes
         
         # Intervall-Variable: Repräsentiert die Aufgabe in der Zeit
@@ -55,43 +48,82 @@ def generate_optimized_schedule(events: list[Event]) -> list:
         )
         intervals.append(interval)
 
-        # Speichert die Variablen für die spätere Nutzung (Extraktion und Constraints)
+        # Speichert die Variablen für die Extraktion und spätere Constraints (Feature 04)
         event_variables[event.id] = {
             'event': event, 
             'start_var': start, 
             'end_var': end, 
+            'duration': duration,
             'interval_var': interval
         }
+        
+        # -------------------------------------------------------------------
+        # B. HARTE CONSTRAINTS, DIE INNERHALB DER SCHLEIFE DEFINIERT WERDEN
+        # -------------------------------------------------------------------
+        
+        # HARD CONSTRAINT 1: Einhaltung fester Termine (z.B. Schulzeit, Arztbesuch)
+        if event.type == TaskType.APPOINTMENT and event.fixed_start_time:
+            
+            # Konvertiere die feste datetime-Startzeit in Minuten seit Mitternacht
+            fixed_minute = event.fixed_start_time.hour * 60 + event.fixed_start_time.minute
+            
+            # Erzwungene Startzeit: MUSS dem festen Zeitpunkt entsprechen.
+            model.Add(start == fixed_minute)
+            
+            # Erzwungene Endzeit: MUSS Start + Dauer entsprechen.
+            model.Add(end == fixed_minute + duration)
+            
+        # HARD CONSTRAINT 2: Dauer muss eingehalten werden
+        # Die Differenz zwischen Ende und Start muss exakt der Dauer entsprechen.
+        model.Add(end - start == duration)
 
-    # In Feature 03 werden hier die model.Add() Constraints hinzugefügt
-    # In Feature 04 wird hier model.Minimize() definiert
 
-    # ----- 2. SOLVER AUSFÜHREN UND ERGEBNISSE EXTRAHIEREN (Prototyp) -----
-    solver = cp_model.CpSolver()
+    # -------------------------------------------------------------------
+    # C. HARTE CONSTRAINTS, DIE NACH DER SCHLEIFE DEFINIERT WERDEN
+    # -------------------------------------------------------------------
+
+    # HARD CONSTRAINT 3: Keine Überlappung aller Aufgaben
+    # Stellt sicher, dass sich keines der Zeitfenster überschneidet. [1, 2]
+    if intervals:
+        model.AddNoOverlap(intervals) 
+        
+    # ----------------------------------------------------
+    # 2. ZIELFUNKTION DEFINIEREN (Wird in Feature 04 implementiert)
+    # ----------------------------------------------------
     
-    # Stellen Sie sicher, dass wir eine Lösung finden können
+    # model.Minimize(sum(objective_terms))
+
+    # ----------------------------------------------------
+    # 3. SOLVER AUSFÜHREN UND ERGEBNISSE EXTRAHIEREN
+    # ----------------------------------------------------
+    
+    solver = cp_model.CpSolver()
+    # Konfiguriere den Solver für die Suche nach einer Lösung (Optimierung folgt in Feature 04)
     status = solver.Solve(model)
     
-    results = 
+    results =
     
+    # Überprüfen, ob eine zulässige (feasibler) oder optimale Lösung gefunden wurde
     if status == cp_model.OPTIMAL or status == cp_model.FEASIBLE:
-        # **WICHTIG:** In Feature 02 können wir die Ergebnisse noch nicht korrekt extrahieren, 
-        # da die Hard Constraints (Feature 03) fehlen.
-        # Wir geben jedoch die grundlegenden Strukturvariablen zurück:
         
         for event_id, vars in event_variables.items():
-            # Da keine Optimierung stattfindet, sind die Werte nur die Grenzen.
-            # Nach Feature 03/04 werden hier die tatsächlichen gelösten Werte abgefragt:
-            # start_minute = solver.Value(vars['start_var'])
             
-            # Platzhalter-Konvertierung (wird in Feature 03 korrigiert)
-            start_time_placeholder = datetime.min + timedelta(minutes=DAY_START_MINUTE)
+            # Liest den vom Solver berechneten Start- und Endwert in Minuten aus.
+            start_minute = solver.Value(vars['start_var'])
+            end_minute = solver.Value(vars['end_var'])
             
+            # Konvertierung der Minuten zurück in datetime-Objekte (Basis: 00:00)
+            base_datetime = datetime.min.replace(hour=0, minute=0)
+            start_time = base_datetime + timedelta(minutes=start_minute)
+            end_time = base_datetime + timedelta(minutes=end_minute)
+
             results.append(ScheduledSlot(
                 event_id=event_id,
                 name=vars['event'].name,
-                start_time=start_time_placeholder,
-                end_time=start_time_placeholder + timedelta(minutes=vars['event'].duration_minutes)
+                start_time=start_time,
+                end_time=end_time
             ))
+            
+    # HIER: Zukünftige Fehlerbehandlung für status == INFEASIBLE (Plan unmöglich) hinzufügen.
 
     return results
