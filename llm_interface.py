@@ -1,7 +1,5 @@
-# LLM INTERFACE - UPDATE FÜR KOMPLEXE ANFRAGEN
-# - Modell auf gemini-2.5-pro geändert, wie gewünscht
-# - Deutlich verbesserter System-Prompt für die Generierung von Listen
-# - Detailliertes Fehler-Logging, um die rohe KI-Antwort im Fehlerfall zu sehen
+# LLM INTERFACE - UPDATE FÜR WETTER-LOGIK
+# Der System-Prompt wurde erweitert, damit die KI das neue Feld 'is_weather_dependent' versteht.
 
 import google.generativeai as genai
 import os
@@ -24,24 +22,23 @@ async def parse_task_with_gemini(user_text: str) -> List[Event]:
     Analysiert einen komplexen Benutzersatz, extrahiert EINE ODER MEHRERE Aufgaben
     und gibt eine Liste von Event-Objekten zurück.
     """
-    # Modell auf Wunsch des Nutzers geändert
     model = genai.GenerativeModel('gemini-2.5-pro')
 
     system_prompt = """
     Du bist ein hochpräziser Assistent, der Benutzereingaben in eine JSON-Liste von Event-Objekten umwandelt.
-    Analysiere den Text und extrahiere ALLE genannten Aufgaben, auch wenn es viele sind.
-    Deine Antwort MUSS eine valide JSON-Liste sein. Es ist entscheidend, dass die Syntax perfekt ist (keine nachgestellten Kommas!).
+    Deine Antwort MUSS eine valide JSON-Liste sein.
     Jedes Objekt muss exakt dem Pydantic-Modell 'Event' entsprechen.
     - 'id': Erfinde eine eindeutige ID im Format 'llm-event-<uuid>'.
-    - 'name': Ein kurzer, prägnanter Name. Für sich wiederholende Aufgaben, nummeriere sie (z.B. "Kleine Aufgabe 1", "Kleine Aufgabe 2").
+    - 'name': Ein kurzer, prägnanter Name.
     - 'type': 'flexible_task' oder 'fixed_appointment'.
     - 'duration_minutes': Eine Zahl.
-    - 'fixed_start_time': String im Format 'YYYY-MM-DDTHH:MM:SS' oder null. Verwende das morgige Datum, wenn keines angegeben ist.
+    - 'fixed_start_time': String im Format 'YYYY-MM-DDTHH:MM:SS' oder null. Verwende das morgige Datum.
     - 'priority': Eine Zahl zwischen 1 und 5.
     - 'preferred_time_block': 'morning', 'afternoon', 'evening' oder null.
     - 'required_location': Ein String oder null.
+    - 'is_weather_dependent': Setze dies auf true, wenn der Text Wörter wie 'draußen', 'im Park', 'wetterabhängig', 'joggen' etc. enthält. Sonst false.
     """
-    raw_json_text = "" # Wichtig für das Fehler-Logging
+    raw_json_text = ""
     try:
         full_prompt = f"{system_prompt}\n\nBenutzereingabe: '{user_text}'"
         
@@ -78,7 +75,6 @@ async def generate_schedule_explanation(schedule: List[ScheduledSlot], user_requ
     """
     Generiert eine freundliche, menschliche Erklärung für einen fertigen Zeitplan.
     """
-    # Modell auf Wunsch des Nutzers geändert
     model = genai.GenerativeModel('gemini-2.5-pro')
     
     schedule_str = ""
@@ -94,7 +90,8 @@ async def generate_schedule_explanation(schedule: List[ScheduledSlot], user_requ
     {schedule_str}
 
     Fasse die wichtigsten Entscheidungen in 1-2 Sätzen zusammen.
-    Erkläre kurz, warum die Aufgaben so angeordnet wurden (z.B. "Ich habe deine wichtigste Aufgabe direkt an den Anfang des Tages gelegt...").
+    Erkläre kurz, warum die Aufgaben so angeordnet wurden.
+    Wenn der Plan leer ist, weil eine wetterabhängige Aufgabe wegen schlechten Wetters nicht geplant wurde, erwähne das explizit.
     Sei ermutigend und freundlich.
     """
     
