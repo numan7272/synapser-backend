@@ -1,11 +1,16 @@
 from fastapi import FastAPI, HTTPException
-from models import Event, ScheduledSlot # Import der Pydantic-Datenmodelle
-from scheduler import generate_optimized_schedule # Import des KI-Kerns
-from llm_interface import parse_task_with_gemini # NEU: Import des Gemini-Interfaces
+from models import Event, ScheduledSlot, SchedulingResponse
+from scheduler import generate_optimized_schedule
+from llm_interface import parse_task_with_gemini, generate_schedule_explanation
 import uvicorn
 from typing import List
-from datetime import datetime
+from datetime import date
+
+# --- Datenmodell für KI-Anfrage ---
 from pydantic import BaseModel
+class AiTaskRequest(BaseModel):
+    current_events: List[Event]
+    new_task_text: str
 
 # =========================================================
 # APP INITIALISIERUNG
@@ -16,72 +21,62 @@ app = FastAPI(
 )
 
 # =========================================================
-# NEUES DATENMODELL FÜR DIE KI-ANFRAGE
-# =========================================================
-class AIUpdateRequest(BaseModel):
-    current_events: List[Event]
-    new_task_text: str
-
-# =========================================================
 # API ENDPUNKTE
 # =========================================================
 
 @app.post(
     "/schedule/optimize", 
-    response_model=List[ScheduledSlot],
+    response_model=SchedulingResponse,
     summary="Optimiert einen Tagesplan (MVP-Endpunkt)"
 )
 async def optimize_schedule(events: List[Event]):
-    """Empfängt eine Liste von Events und berechnet den optimalen Plan."""
     if not events:
-        return []
-    optimized_slots = generate_optimized_schedule(events)
-    if optimized_slots is None:
-        raise HTTPException(
-            status_code=409,
-            detail="Keine gültige Planung möglich. Die Termine und Aufgaben stehen im Konflikt."
-        )
-    return optimized_slots
+        return SchedulingResponse(schedule=[], explanation="Dein Tag ist noch leer! Füge Aufgaben hinzu, um ihn zu planen.")
 
-# --- NEUER ENDPUNKT FÜR PHASE 2 ---
+    optimized_slots = generate_optimized_schedule(events)
+
+    if optimized_slots is None:
+        raise HTTPException(status_code=409, detail="Keine gültige Planung möglich.")
+    
+    # NEU: Erklärung generieren lassen
+    explanation = generate_schedule_explanation(optimized_slots)
+    
+    return SchedulingResponse(schedule=optimized_slots, explanation=explanation)
+
 @app.post(
-    "/schedule/add-with-ai",
-    response_model=List[ScheduledSlot],
+    "/schedule/add-with-ai", 
+    response_model=SchedulingResponse,
     summary="Fügt eine Aufgabe mittels KI hinzu und plant den Tag neu"
 )
-async def add_task_with_ai(request: AIUpdateRequest):
+async def add_schedule_with_ai(request: AiTaskRequest):
     """
     Empfängt einen bestehenden Plan und eine neue Aufgabe in Textform.
-    1. Nutzt Gemini, um den Text in ein Event-Objekt umzuwandeln.
-    2. Fügt das neue Event zur Liste hinzu.
-    3. Übergibt die komplette Liste an den Solver zur Neuplanung.
+    Nutzt Gemini, um den Text in ein Event-Objekt umzuwandeln.
+    Fügt das neue Event zur Liste hinzu.
+    Übergibt die komplette Liste an den Solver zur Neuplanung.
     """
-    # Das heutige Datum als Referenz für Gemini (z.B. für "morgen")
-    today = datetime.now().date()
+    reference_date = date.today()
+    if request.current_events:
+        # Bestimmt das Datum aus dem ersten Event mit einer festen Zeit, ansonsten wird heute genommen
+        first_fixed_event = next((e for e in request.current_events if e.fixed_start_time), None)
+        if first_fixed_event:
+            reference_date = first_fixed_event.fixed_start_time.date()
     
-    # Rufe die neue LLM-Schnittstelle auf
-    new_event = parse_task_with_gemini(request.new_task_text, today)
+    new_event = parse_task_with_gemini(request.new_task_text, reference_date)
     
-    if not new_event:
-        raise HTTPException(
-            status_code=400, # Bad Request
-            detail="Die KI konnte die Aufgabe nicht verstehen oder verarbeiten. Bitte formulieren Sie die Anfrage klarer."
-        )
-        
-    # Füge das neue, von der KI erstellte Event zur bestehenden Liste hinzu
-    all_events = request.current_events + [new_event]
-    
-    # Rufe den bekannten Solver mit der aktualisierten Event-Liste auf
-    optimized_slots = generate_optimized_schedule(all_events)
-    
-    if optimized_slots is None:
-        raise HTTPException(
-            status_code=409, # Conflict
-            detail="Keine gültige Planung möglich, nachdem die neue Aufgabe hinzugefügt wurde. Die Termine stehen im Konflikt."
-        )
-        
-    return optimized_slots
+    if new_event is None:
+        raise HTTPException(status_code=400, detail="Die KI konnte die Aufgabe nicht verstehen oder verarbeiten. Bitte formulieren Sie die Anfrage klarer.")
 
+    all_events = request.current_events + [new_event]
+    optimized_slots = generate_optimized_schedule(all_events)
+
+    if optimized_slots is None:
+        raise HTTPException(status_code=409, detail="Keine gültige Planung möglich nach Hinzufügen der neuen Aufgabe.")
+
+    # NEU: Erklärung generieren lassen
+    explanation = generate_schedule_explanation(optimized_slots)
+
+    return SchedulingResponse(schedule=optimized_slots, explanation=explanation)
 
 # =========================================================
 # LOKALER STARTPUNKT

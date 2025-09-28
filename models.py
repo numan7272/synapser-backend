@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field
 from datetime import datetime
 from enum import Enum
+from typing import List
 
 # =========================================================
 # 1. ENUMS (Feste Auswahlmöglichkeiten)
@@ -15,7 +16,7 @@ class TaskType(str, Enum):
 class TimePreference(str, Enum):
     """Weiche Constraint: Bevorzugter Zeitblock für flexible Aufgaben."""
     MORNING = "morning"             # Vormittag (z.B. 8:00 - 12:00)
-    AFTERNOON = "afternoon"         # Nachmittag (z.B. 12:00 - 17:00)
+    AFTERNOON = "afternoon"           # Nachmittag (z.B. 12:00 - 17:00)
     EVENING = "evening"             # Abend (z.B. 17:00 - 22:00)
 
 # =========================================================
@@ -61,9 +62,19 @@ class Event(BaseModel):
 class ScheduledSlot(BaseModel):
     """
     Definiert den vom KI-Planer zugewiesenen optimalen Zeitblock.
-    Wird vom Backend an das Frontend zurückgegeben.
     """
     event_id: str
     name: str
     start_time: datetime = Field(..., description="Vom Solver berechnete Startzeit.")
     end_time: datetime = Field(..., description="Vom Solver berechnete Endzeit.")
+
+# =========================================================
+# 4. NEUE AUSGABEKLASSE: SchedulingResponse (Kombinierte Antwort)
+# =========================================================
+
+class SchedulingResponse(BaseModel):
+    """
+    Definiert die finale Antwortstruktur der API, die den Plan und die Erklärung enthält.
+    """
+    schedule: List[ScheduledSlot] = Field(..., description="Die Liste der geplanten Zeitblöcke.")
+    explanation: str = Field(..., description="Eine von der KI generierte Erklärung des Plans.")

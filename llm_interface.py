@@ -1,10 +1,11 @@
 import os
 import json
 from datetime import datetime, date, timedelta
-from models import Event, TaskType, TimePreference
+from models import Event, ScheduledSlot
 import google.generativeai as genai
 from dotenv import load_dotenv
 from pydantic import ValidationError
+from typing import List
 
 # --- SICHERE API-SCHLÜSSEL KONFIGURATION ---
 load_dotenv()
@@ -18,6 +19,7 @@ try:
 except Exception as e:
     print(f"Fehler bei der Konfiguration der Gemini-API: {e}")
 
+# ... bestehender Code von get_event_schema_prompt() und parse_task_with_gemini() ...
 def get_event_schema_prompt() -> str:
     """Erstellt den Schema-Teil des Prompts für das LLM."""
     schema = Event.model_json_schema()
@@ -36,7 +38,6 @@ def parse_task_with_gemini(task_text: str, reference_date: date) -> Event | None
         print("GEMINI_API_KEY nicht gefunden/gesetzt. LLM-Interface kann nicht verwendet werden.")
         return None
         
-    # Auf Wunsch auf das spezifische Modell 'gemini-2.5-pro' geändert.
     model = genai.GenerativeModel('gemini-2.5-pro')
     event_schema = get_event_schema_prompt()
     
@@ -45,10 +46,8 @@ def parse_task_with_gemini(task_text: str, reference_date: date) -> Event | None
     system_prompt = f"""
 Du bist eine API zur Aufgaben-Analyse. Deine einzige Aufgabe ist es, einen Benutzer-Text in ein JSON-Objekt umzuwandeln, das exakt dem folgenden JSON-Schema entspricht.
 Gib NUR das JSON-Objekt zurück, ohne umschließende Zeichen oder Erklärungen.
-
 **HEUTIGES DATUM FÜR KONTEXT:** {reference_date.strftime('%Y-%m-%d')}
 **MORGIGES DATUM FÜR KONTEXT:** {tomorrow.strftime('%Y-%m-%d')}
-
 **Regeln für die Umwandlung:**
 1.  **id**: Generiere eine temporäre ID, z.B. "llm-event-placeholder".
 2.  **name**: Fasse die Aufgabe kurz und prägnant zusammen. Dieses Feld ist PFLICHT.
@@ -59,7 +58,6 @@ Gib NUR das JSON-Objekt zurück, ohne umschließende Zeichen oder Erklärungen.
 7.  **preferred_time_block**: Leite die Tageszeit ab. Wenn keine Präferenz genannt wird, MUSS es `null` sein. Erlaubte Werte: "morning", "afternoon", "evening".
 8.  **is_interruptible**: Setze dieses Feld immer auf `false`.
 9.  **required_location**: Setze dieses Feld immer auf `null`.
-
 **Beispiel:**
 Benutzer-Text: "Ich muss morgen Nachmittag dringend einkaufen gehen, dauert ca. eine Stunde"
 Erwartetes JSON:
@@ -74,7 +72,6 @@ Erwartetes JSON:
   "preferred_time_block": "afternoon",
   "required_location": null
 }}
-
 **JSON-Schema, dem du folgen MUSST:**
 {event_schema}
 """
@@ -85,53 +82,74 @@ Erwartetes JSON:
             generation_config={"response_mime_type": "application/json"}
         )
         raw_response_text = response.text
-        
         event_data = json.loads(raw_response_text)
         
-        # --- FINALER, SEHR ROBUSTER BEREINIGUNGS-SCHRITT ---
-        # Korrigiert häufige LLM-Fehler (z.B. Zahlen als Strings, Enum-Fehler), bevor die Validierung stattfindet.
-        
-        # 1. Zahlen umwandeln
         for key in ['priority', 'duration_minutes']:
             if key in event_data and event_data[key] is not None:
                 try:
                     event_data[key] = int(event_data[key])
                 except (ValueError, TypeError):
-                     # Lässt den Validierungsfehler bewusst zu, um das Problem zu sehen
                     pass
-
-        # 2. Leere Strings in None umwandeln, was Pydantic erwartet
         for key, value in event_data.items():
             if value == "":
                 event_data[key] = None
-        
-        # 3. Enum-Werte normalisieren
         if 'type' in event_data and isinstance(event_data.get('type'), str):
             event_data['type'] = event_data['type'].lower().strip()
-        
         if 'preferred_time_block' in event_data and isinstance(event_data.get('preferred_time_block'), str):
             event_data['preferred_time_block'] = event_data['preferred_time_block'].lower().strip()
-        # -------------------------------------------
 
         event_data['id'] = f"llm-event-{int(datetime.now().timestamp())}"
-        
-        # Finale Validierung mit dem bereinigten Objekt
         parsed_event = Event(**event_data)
-        
         return parsed_event
     
     except ValidationError as e:
-        print("\n--- PYDANTIC VALIDATION ERROR ---")
-        print(f"Das vom LLM generierte JSON ist valide, aber passt nicht zum Datenmodell: {e}")
-        print("\nRohe Antwort der KI, die den Fehler verursacht hat:")
-        print(raw_response_text)
-        print("---------------------------------\n")
+        print(f"\n--- PYDANTIC VALIDATION ERROR ---\n{e}\nRaw Response:\n{raw_response_text}\n---------------------------------\n")
+        return None
+    except Exception as e:
+        print(f"\n--- ALLGEMEINER FEHLER BEI DER GEMINI ANALYSE ---\n{e}\nRaw Response:\n{raw_response_text}\n----------------------------------------------\n")
         return None
 
+# =========================================================
+# NEUE FUNKTION (FEATURE 12)
+# =========================================================
+def generate_schedule_explanation(schedule: List[ScheduledSlot]) -> str:
+    """
+    Generiert eine natürliche Sprach-Erklärung für einen gegebenen Zeitplan.
+    """
+    if not API_KEY or API_KEY == "DEIN_API_SCHLUESSEL_HIER":
+        return "Die Erklärung konnte nicht generiert werden, da der KI-Service nicht konfiguriert ist."
+    
+    # Den Zeitplan in ein einfaches Textformat für die KI umwandeln
+    schedule_text = ""
+    for slot in sorted(schedule, key=lambda x: x.start_time):
+        start = slot.start_time.strftime('%H:%M')
+        end = slot.end_time.strftime('%H:%M')
+        schedule_text += f"- {start} bis {end}: {slot.name}\n"
+
+    # KI-Modell und Prompt definieren
+    model = genai.GenerativeModel('gemini-2.5-pro')
+    
+    prompt = f"""
+Du bist ein freundlicher und motivierender persönlicher Assistent.
+Deine Aufgabe ist es, den folgenden Tagesplan in 2-3 Sätzen zusammenzufassen und zu erklären, warum er gut ist.
+
+**Regeln für die Erklärung:**
+- Sprich den Nutzer direkt an (Du-Form).
+- Beginne mit einer positiven, ermutigenden Bemerkung.
+- Erkläre kurz die Logik des Plans (z.B. "wichtige Aufgaben zuerst", "Pausen berücksichtigt", "Wunschzeiten eingeplant").
+- Schließe mit einem motivierenden Satz.
+- Antworte NUR mit dem Erklärungstext, ohne zusätzliche Einleitungen.
+
+**Hier ist der Tagesplan:**
+{schedule_text}
+
+**Deine Zusammenfassung:**
+"""
+
+    try:
+        response = model.generate_content(prompt)
+        return response.text.strip()
     except Exception as e:
-        print(f"\n--- ALLGEMEINER FEHLER BEI DER GEMINI ANALYSE ---")
-        print(f"Fehler: {e}")
-        print("\nRohe Antwort der KI, die den Fehler verursacht hat:")
-        print(raw_response_text)
-        print("----------------------------------------------\n")
-        return None
+        print(f"Fehler bei der Generierung der Erklärung: {e}")
+        return "Ich habe deinen Plan erstellt, konnte aber leider keine Zusammenfassung dafür schreiben."
+
