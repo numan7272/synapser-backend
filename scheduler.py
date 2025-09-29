@@ -1,13 +1,14 @@
-# HYBRID SCHEDULER (FEATURE 21 - KOMPLETT)
-# Diese Version enthält den vollständigen Code für BEIDE Algorithmen.
+# HYBRID SCHEDULER (RELEASE V2.0.0)
+# - home_location wird als Parameter übergeben (kein Hardcoding mehr)
+# - print()-Anweisungen durch robustes logging ersetzt
 
+import logging
 from ortools.sat.python import cp_model
 from datetime import datetime, timedelta, time
 from models import Event, ScheduledSlot, TaskType, TimePreference
 from typing import List, Dict
 from geo_service import get_travel_time_minutes
 from weather_service import is_bad_weather_forecasted
-import uuid
 
 # =========================================================
 # 0. KONSTANTEN
@@ -26,7 +27,7 @@ TIME_PREFERENCE_WINDOWS = {
 # 1. HAUPTFUNKTION (DIE "WEICHE")
 # =========================================================
 
-def generate_optimized_schedule(events: List[Event], home_location: str = "Kiel, Deutschland") -> List[ScheduledSlot] | None:
+def generate_optimized_schedule(events: List[Event], home_location: str) -> List[ScheduledSlot] | None:
     """
     Dispatcher-Funktion, die den passenden Algorithmus auswählt und den Wetter-Check durchführt.
     """
@@ -39,24 +40,24 @@ def generate_optimized_schedule(events: List[Event], home_location: str = "Kiel,
     for event in events:
         if event.is_weather_dependent and event.required_location:
             if is_bad_weather_forecasted(event.required_location, tomorrow):
-                print(f"WARNUNG: Wetterabhängige Aufgabe '{event.name}' wird wegen schlechter Vorhersage übersprungen.")
-                continue  # Überspringe dieses Event
+                logging.warning(f"Wetterabhängige Aufgabe '{event.name}' wird wegen schlechter Vorhersage übersprungen.")
+                continue
         filtered_events.append(event)
     
     num_events = len(filtered_events)
-    print(f"INFO: Hybrid-Scheduler startet mit {num_events} Aufgaben nach Wetter-Check.")
+    logging.info(f"Hybrid-Scheduler startet mit {num_events} Aufgaben nach Wetter-Check.")
 
     if num_events == 0:
         return []
 
     # Tier 1: Hochpräziser Solver
     if num_events < 15:
-        print("INFO: Nutze Tier 1: CP-SAT Solver.")
+        logging.info("Nutze Tier 1: CP-SAT Solver.")
         return _solve_with_cp_sat(filtered_events, home_location)
 
     # Tier 2: Schneller Greedy-Algorithmus
     else:
-        print("INFO: Nutze Tier 2: Schneller Greedy-Algorithmus.")
+        logging.info("Nutze Tier 2: Schneller Greedy-Algorithmus.")
         return _solve_with_greedy_algorithm(filtered_events, home_location)
 
 
@@ -70,7 +71,6 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
     """
     model = cp_model.CpModel()
     
-    # Events mit Fahrten anreichern
     all_events_with_drives = []
     drive_to_event_map, drive_from_event_map = {}, {}
     for event in events:
@@ -87,7 +87,6 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
                 all_events_with_drives.append(drive_from)
                 drive_from_event_map[drive_from.id] = event.id
 
-    # Solver-Variablen erstellen
     event_variables = {}
     intervals = []
     for event in all_events_with_drives:
@@ -97,7 +96,6 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
         intervals.append(interval)
         event_variables[event.id] = {'event': event, 'start_var': start, 'end_var': end, 'interval_var': interval}
         
-    # Harte Constraints
     model.AddNoOverlap(intervals)
     for event_id, variables in event_variables.items():
         event = variables['event']
@@ -114,7 +112,6 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
     for drive_from_id, main_event_id in drive_from_event_map.items():
         model.Add(event_variables[drive_from_id]['start_var'] == event_variables[main_event_id]['end_var'])
 
-    # Weiche Constraints (Zielfunktion)
     objective_terms = []
     for event_id, variables in event_variables.items():
         event, start_var = variables['event'], variables['start_var']
@@ -124,11 +121,10 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
             pref_start, pref_end = TIME_PREFERENCE_WINDOWS[event.preferred_time_block]
             is_outside = model.NewBoolVar(f'outside_{event_id}')
             model.Add(start_var < pref_start).OnlyEnforceIf(is_outside)
-            model.Add(start_var > pref_end).OnlyEnforceIf(is_outside) # Simple logic for outside window
+            model.Add(start_var > pref_end).OnlyEnforceIf(is_outside)
             objective_terms.append(is_outside * 1000)
     model.Minimize(sum(objective_terms))
 
-    # Solver laufen lassen
     solver = cp_model.CpSolver()
     status = solver.Solve(model)
     
@@ -142,7 +138,10 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
             end_time = datetime.combine(base_date, time()) + timedelta(minutes=end_minute)
             results.append(ScheduledSlot(event_id=event_id, name=variables['event'].name, start_time=start_time, end_time=end_time))
         results.sort(key=lambda x: x.start_time)
+        logging.info(f"CP-SAT Solver hat eine Lösung mit Status {solver.StatusName(status)} gefunden.")
         return results
+    
+    logging.error("CP-SAT Solver konnte keine Lösung finden.")
     return None
 
 # =========================================================
@@ -155,7 +154,6 @@ def _solve_with_greedy_algorithm(events: List[Event], home_location: str) -> Lis
     """
     schedule: Dict[int, str] = {i: "free" for i in range(DAY_START_MINUTE, DAY_END_MINUTE + 1)}
     
-    # Feste Termine zuerst eintragen
     fixed_events = [e for e in events if e.type == TaskType.APPOINTMENT and e.fixed_start_time]
     flexible_events = [e for e in events if e.type != TaskType.APPOINTMENT]
     
@@ -170,7 +168,6 @@ def _solve_with_greedy_algorithm(events: List[Event], home_location: str) -> Lis
         end_time = start_time + timedelta(minutes=event.duration_minutes)
         results.append(ScheduledSlot(event_id=event.id, name=event.name, start_time=start_time, end_time=end_time))
         
-    # Flexible Events sortieren: Prio 1-2, dann nach Dauer
     flexible_events.sort(key=lambda e: (e.priority > 2, -e.duration_minutes))
 
     for event in flexible_events:
@@ -184,5 +181,5 @@ def _solve_with_greedy_algorithm(events: List[Event], home_location: str) -> Lis
                 break 
                 
     results.sort(key=lambda x: x.start_time)
+    logging.info(f"Greedy-Algorithmus hat einen Plan mit {len(results)} Slots erstellt.")
     return results
-
