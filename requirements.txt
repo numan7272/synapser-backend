@@ -2,4 +2,6 @@ fastapi
 uvicorn[standard]
 pydantic
 ortools
-pytest
+google-generativeai
+python-dotenv
+googlemaps
