@@ -37,20 +37,20 @@ Containerisierung: Docker
 Folge diesen Schritten, um das Backend lokal zum Laufen zu bringen.
 
 1. Repository klonen
-git clone [https://github.com/numan7272/synapser-backend.git](https://github.com/numan7272/synapser-backend.git)
-cd synapser-backend
+```git clone [https://github.com/numan7272/synapser-backend.git](https://github.com/numan7272/synapser-backend.git)```
+```cd synapser-backend```
 
 2. Virtuelle Umgebung erstellen & aktivieren
 Es wird dringend empfohlen, eine virtuelle Umgebung zu verwenden.
 
 # Neue Umgebung erstellen (mit Python 3.11+)
-python -m venv .venv
+```python -m venv .venv```
 
 # Umgebung aktivieren
 # Windows:
-.venv\Scripts\activate
+```.venv\Scripts\activate```
 # macOS/Linux:
-# source .venv/bin/activate
+```# source .venv/bin/activate```
 
 3. API-Schlüssel einrichten
 Erstelle eine Datei namens .env im Hauptverzeichnis des Projekts und füge deine API-Schlüssel hinzu.
@@ -58,20 +58,20 @@ Erstelle eine Datei namens .env im Hauptverzeichnis des Projekts und füge deine
 # .env Datei
 
 # Erforderlich für die KI-Funktionen (Aufgabenerfassung, Erklärungen)
-GEMINI_API_KEY="DEIN_GEMINI_API_SCHLUESSEL"
+```GEMINI_API_KEY="DEIN_GEMINI_API_SCHLUESSEL"```
 
 # Erforderlich für die Berechnung von Fahrzeiten und die Umwandlung von Orten in Koordinaten
-GOOGLE_MAPS_API_KEY="DEIN_GOOGLE_MAPS_API_SCHLUESSEL"
+```GOOGLE_MAPS_API_KEY="DEIN_GOOGLE_MAPS_API_SCHLUESSEL"```
 
 4. Abhängigkeiten installieren
 Installiere alle notwendigen Python-Pakete.
 
-pip install -r requirements.txt
+```pip install -r requirements.txt```
 
 ▶️ API starten
 Führe diesen Befehl im Terminal aus, um den Server zu starten.
 
-uvicorn main:app --reload
+```uvicorn main:app --reload```
 
 Der Server ist jetzt unter http://127.0.0.1:8000 erreichbar.
 
