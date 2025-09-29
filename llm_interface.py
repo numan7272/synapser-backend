@@ -22,7 +22,7 @@ async def parse_task_with_gemini(user_text: str) -> List[Event]:
     Analysiert einen komplexen Benutzersatz, extrahiert EINE ODER MEHRERE Aufgaben
     und gibt eine Liste von Event-Objekten zurück.
     """
-    model = genai.GenerativeModel('gemini-2.5-pro')
+    model = genai.GenerativeModel("gemini-2.5-pro")
 
     system_prompt = """
     Du bist ein hochpräziser Assistent, der Benutzereingaben in eine JSON-Liste von Event-Objekten umwandelt.
@@ -41,24 +41,23 @@ async def parse_task_with_gemini(user_text: str) -> List[Event]:
     raw_json_text = ""
     try:
         full_prompt = f"{system_prompt}\n\nBenutzereingabe: '{user_text}'"
-        
+
         response = await model.generate_content_async(
-            full_prompt,
-            generation_config={"response_mime_type": "application/json"}
+            full_prompt, generation_config={"response_mime_type": "application/json"}
         )
-        
+
         raw_json_text = response.text
         parsed_json = json.loads(raw_json_text)
-        
+
         events = []
         if not isinstance(parsed_json, list):
             parsed_json = [parsed_json]
 
         for item in parsed_json:
-            if 'id' not in item or not item['id']:
-                item['id'] = f"llm-event-{uuid.uuid4()}"
+            if "id" not in item or not item["id"]:
+                item["id"] = f"llm-event-{uuid.uuid4()}"
             events.append(Event(**item))
-        
+
         print(f"INFO: KI hat {len(events)} Events erfolgreich geparst.")
         return events
 
@@ -71,16 +70,18 @@ async def parse_task_with_gemini(user_text: str) -> List[Event]:
         return []
 
 
-async def generate_schedule_explanation(schedule: List[ScheduledSlot], user_request: str = "") -> str:
+async def generate_schedule_explanation(
+    schedule: List[ScheduledSlot], user_request: str = ""
+) -> str:
     """
     Generiert eine freundliche, menschliche Erklärung für einen fertigen Zeitplan.
     """
-    model = genai.GenerativeModel('gemini-2.5-pro')
-    
+    model = genai.GenerativeModel("gemini-2.5-pro")
+
     schedule_str = ""
     for slot in schedule:
-        start = slot.start_time.strftime('%H:%M')
-        end = slot.end_time.strftime('%H:%M')
+        start = slot.start_time.strftime("%H:%M")
+        end = slot.end_time.strftime("%H:%M")
         schedule_str += f"- {slot.name}: {start} - {end}\n"
 
     prompt = f"""
@@ -94,7 +95,7 @@ async def generate_schedule_explanation(schedule: List[ScheduledSlot], user_requ
     Wenn der Plan leer ist, weil eine wetterabhängige Aufgabe wegen schlechten Wetters nicht geplant wurde, erwähne das explizit.
     Sei ermutigend und freundlich.
     """
-    
+
     try:
         response = await model.generate_content_async(prompt)
         return response.text
@@ -102,4 +103,3 @@ async def generate_schedule_explanation(schedule: List[ScheduledSlot], user_requ
         print(f"--- FEHLER BEI DER ERKLÄRUNGS-GENERIERUNG ---")
         print(f"Fehler: {e}")
         return "Hier ist dein optimierter Plan!"
-
