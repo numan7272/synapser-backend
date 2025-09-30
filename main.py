@@ -1,37 +1,26 @@
-# MAIN API (RELEASE V2.0.0)
-# - Robustes Logging in eine Datei implementiert
-# - 'home_location' als optionaler API-Parameter hinzugefügt
-# - Alle Endpunkte (Planung, KI, Automation) sind integriert
+# MAIN API (FEATURE 40 - PROFIL-NUTZUNG)
+# - Bestehende Endpunkte nutzen jetzt das gespeicherte UserProfile.
 
 import logging
 from fastapi import FastAPI, HTTPException
 from typing import List
 from datetime import timedelta
 
-# Importiere alle notwendigen Modelle
 from models import (
     Event, 
     ScheduledSlot, 
     SchedulingRequest, 
     SchedulingResponse, 
-    SleepTimeResponse
+    SleepTimeResponse,
+    OnboardingRequest,
+    UserProfile
 )
 from scheduler import generate_optimized_schedule
 from llm_interface import parse_task_with_gemini, generate_schedule_explanation
+from user_context_service import save_user_profile, get_user_profile
 
-# =========================================================
-# 1. LOGGING & APP INITIALISIERUNG
-# =========================================================
-
-# Richte ein einfaches Logging ein, das in eine Datei schreibt
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    filename='synapser_api.log', # Name der Log-Datei
-    filemode='a' # 'a' für append (anhängen)
-)
-
-# Definiere einen Logger für diese Anwendung
+# Logging-Konfiguration...
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s', filename='synapser_api.log', filemode='a')
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
@@ -39,70 +28,86 @@ app = FastAPI(
     description="API zur intelligenten Optimierung von Tagesplänen (v2.0.0)"
 )
 
-# Temporärer In-Memory-Cache für den zuletzt erstellten Plan
 latest_schedule_cache: List[ScheduledSlot] = []
 
 # =========================================================
-# 2. API ENDPUNKTE
+# ONBOARDING ENDPUNKT
 # =========================================================
+@app.post("/onboarding/submit", status_code=204, summary="Speichert die Nutzerpräferenzen")
+async def submit_onboarding(request: OnboardingRequest):
+    logger.info(f"Onboarding-Daten für Nutzer {request.user_id} erhalten.")
+    user_profile = UserProfile(**request.model_dump())
+    save_user_profile(user_profile)
+    logger.info(f"Profil für Nutzer {request.user_id} erfolgreich gespeichert.")
+    return
+
+# =========================================================
+# PLANUNGS-ENDPUNKTE (AKTUALISIERT)
+# =========================================================
+
+# Hilfsfunktion, um das Nutzerprofil zu laden und Fehler zu behandeln
+def _get_user_profile_or_raise(user_id: str) -> UserProfile:
+    profile = get_user_profile(user_id)
+    if not profile:
+        logger.warning(f"Kein Profil für Nutzer-ID {user_id} gefunden. Onboarding erforderlich.")
+        raise HTTPException(status_code=404, detail=f"Kein Profil für Nutzer-ID {user_id} gefunden. Bitte zuerst Onboarding durchführen.")
+    return profile
 
 @app.post(
     "/schedule/optimize",
     response_model=SchedulingResponse,
-    summary="Optimiert einen Tagesplan (MVP-Endpunkt)"
+    summary="Optimiert einen Tagesplan basierend auf dem Nutzerprofil"
 )
 async def optimize_schedule(request: SchedulingRequest):
-    logger.info(f"Anfrage für /schedule/optimize erhalten mit {len(request.current_events)} Events.")
+    logger.info(f"Anfrage für /schedule/optimize von Nutzer {request.user_id} erhalten.")
+    profile = _get_user_profile_or_raise(request.user_id)
+    
     if not request.current_events:
         return SchedulingResponse(schedule=[], explanation="Der Plan ist leer.")
 
-    optimized_slots = generate_optimized_schedule(request.current_events, request.home_location)
+    optimized_slots = generate_optimized_schedule(request.current_events, profile.home_location)
     if not optimized_slots:
-        logger.error("Der Solver konnte keine Lösung für die optimize-Anfrage finden.")
         raise HTTPException(status_code=409, detail="Keine gültige Planung möglich.")
     
-    explanation = await generate_schedule_explanation(optimized_slots)
-    logger.info("Plan erfolgreich optimiert und Erklärung generiert.")
+    explanation = await generate_schedule_explanation(optimized_slots, profile=profile)
     return SchedulingResponse(schedule=optimized_slots, explanation=explanation)
+
 
 @app.post(
     "/schedule/add-with-ai",
     response_model=SchedulingResponse,
-    summary="Fügt eine Aufgabe mittels KI hinzu und plant den Tag neu"
+    summary="Fügt eine Aufgabe mittels KI hinzu und nutzt dabei den Nutzerkontext"
 )
 async def add_with_ai(request: SchedulingRequest):
-    logger.info(f"Anfrage für /add-with-ai erhalten. Text: '{request.new_task_text}'")
-    newly_parsed_events = await parse_task_with_gemini(request.new_task_text)
+    logger.info(f"Anfrage für /add-with-ai von Nutzer {request.user_id} erhalten.")
+    profile = _get_user_profile_or_raise(request.user_id)
+    
+    newly_parsed_events = await parse_task_with_gemini(request.new_task_text, profile=profile)
     if not newly_parsed_events:
-        logger.warning(f"Die KI konnte keine Events aus dem Text extrahieren: '{request.new_task_text}'")
         raise HTTPException(status_code=400, detail="Die KI konnte die Aufgabe nicht verstehen oder verarbeiten.")
     
     all_events = request.current_events + newly_parsed_events
-    optimized_slots = generate_optimized_schedule(all_events, request.home_location)
+    optimized_slots = generate_optimized_schedule(all_events, profile.home_location)
     if optimized_slots is None:
-        logger.error("Der Solver konnte keine Lösung für die add-with-ai-Anfrage finden.")
         raise HTTPException(status_code=409, detail="Keine gültige Planung möglich.")
 
-    # Speichere den erfolgreichen Plan im Cache
     global latest_schedule_cache
     latest_schedule_cache = optimized_slots
-    logger.info(f"Neuer Plan mit {len(optimized_slots)} Einträgen wurde im Cache gespeichert.")
 
-    explanation = await generate_schedule_explanation(optimized_slots, request.new_task_text)
+    explanation = await generate_schedule_explanation(optimized_slots, request.new_task_text, profile=profile)
     return SchedulingResponse(schedule=optimized_slots, explanation=explanation)
 
+# =========================================================
+# AUTOMATION ENDPUNKT (unverändert)
+# =========================================================
 @app.post(
     "/automation/get-sleep-time",
     response_model=SleepTimeResponse,
     summary="Gibt eine empfohlene Schlafenszeit basierend auf dem Plan zurück"
 )
 async def get_sleep_time():
-    """
-    Analysiert den zuletzt generierten Plan und berechnet eine empfohlene Schlafenszeit.
-    """
     logger.info("Anfrage für /automation/get-sleep-time erhalten.")
     if not latest_schedule_cache:
-        logger.warning("Anfrage für Schlafenszeit, aber kein Plan im Cache gefunden.")
         raise HTTPException(status_code=404, detail="Kein aktiver Plan gefunden.")
 
     sorted_schedule = sorted(latest_schedule_cache, key=lambda x: x.start_time)
@@ -111,7 +116,6 @@ async def get_sleep_time():
     required_sleep_hours = 8.5
     recommended_sleep_time = first_event.start_time - timedelta(hours=required_sleep_hours)
     
-    logger.info(f"Empfohlene Schlafenszeit berechnet: {recommended_sleep_time}")
     return SleepTimeResponse(
         first_event_name=first_event.name,
         first_event_start_time=first_event.start_time,
