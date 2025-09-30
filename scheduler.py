@@ -1,12 +1,12 @@
-# HYBRID SCHEDULER (MIT MEHRTAGES-LOGIK)
-# - Erkennt Events, die länger als ein Tag sind, und behandelt sie korrekt.
+# HYBRID SCHEDULER (VOLLSTÄNDIG)
+# Enthält alle Features: Hybrid-Logik, Wetter, Geo, Verkehrsmittel, Mehrtages-Events & Adress-Validierung.
 
 import logging
 from ortools.sat.python import cp_model
 from datetime import datetime, timedelta, time
 from models import Event, ScheduledSlot, TaskType, TimePreference, TransportationMode
 from typing import List, Dict
-from geo_service import get_travel_time_minutes
+from geo_service import get_travel_time_minutes, get_coordinates
 from weather_service import is_bad_weather_forecasted
 
 # =========================================================
@@ -33,7 +33,7 @@ def generate_optimized_schedule(events: List[Event], home_location: str) -> List
     if not events:
         return []
 
-    # --- Wetter-Check (Feature 21) ---
+    # --- Wetter-Check ---
     filtered_events = []
     tomorrow = datetime.now().date() + timedelta(days=1)
     for event in events:
@@ -49,24 +49,22 @@ def generate_optimized_schedule(events: List[Event], home_location: str) -> List
     if num_events == 0:
         return []
 
-    # Tier 1: Hochpräziser Solver
+    # --- Weiche für den Algorithmus ---
     if num_events < 15:
         logging.info("Nutze Tier 1: CP-SAT Solver.")
         return _solve_with_cp_sat(filtered_events, home_location)
-
-    # Tier 2: Schneller Greedy-Algorithmus
     else:
         logging.info("Nutze Tier 2: Schneller Greedy-Algorithmus.")
         return _solve_with_greedy_algorithm(filtered_events, home_location)
 
 
 # =========================================================
-# 2. TIER 1: CP-SAT SOLVER (HOCHPRÄZISE) - JETZT VOLLSTÄNDIG
+# 2. TIER 1: CP-SAT SOLVER (HOCHPRÄZISE)
 # =========================================================
 
 def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[ScheduledSlot] | None:
     """
-    Der originale, hochpräzise Constraint Programming Solver mit Logik für mehrtägige Events.
+    Der hochpräzise Constraint Programming Solver mit allen Features.
     """
     model = cp_model.CpModel()
     
@@ -74,23 +72,34 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
     drive_to_event_map, drive_from_event_map = {}, {}
     for event in events:
         all_events_with_drives.append(event)
-        if event.required_location and event.required_location.lower() != home_location.lower():
+        
+        is_real_address = False
+        if event.required_location:
+            if get_coordinates(event.required_location):
+                 is_real_address = True
+
+        if event.required_location and is_real_address and event.required_location.lower() != home_location.lower():
+            logging.info(f"'{event.required_location}' als echte Adresse erkannt. Berechne Fahrzeit.")
             mode = event.transportation_mode.value if event.transportation_mode else TransportationMode.DRIVING.value
+            
             travel_to_minutes = get_travel_time_minutes(home_location, event.required_location, mode=mode)
             if travel_to_minutes:
                 drive_to = Event(id=f"drive_to_{event.id}", name=f"Fahrt zu: {event.name}", type=TaskType.DRIVING, duration_minutes=travel_to_minutes, priority=1)
                 all_events_with_drives.append(drive_to)
                 drive_to_event_map[drive_to.id] = event.id
+            
             travel_from_minutes = get_travel_time_minutes(event.required_location, home_location, mode=mode)
             if travel_from_minutes:
                 drive_from = Event(id=f"drive_from_{event.id}", name=f"Rückfahrt von: {event.name}", type=TaskType.DRIVING, duration_minutes=travel_from_minutes, priority=1)
                 all_events_with_drives.append(drive_from)
                 drive_from_event_map[drive_from.id] = event.id
+        elif event.required_location:
+            logging.info(f"'{event.required_location}' ist keine navigierbare Adresse. Keine Fahrzeit berechnet.")
 
     event_variables = {}
     intervals = []
     for event in all_events_with_drives:
-        start = model.NewIntVar(DAY_START_MINUTE, DAY_END_MINUTE * 7, f'start_{event.id}') # Erweitere Horizont auf 7 Tage
+        start = model.NewIntVar(DAY_START_MINUTE, DAY_END_MINUTE * 7, f'start_{event.id}')
         end = model.NewIntVar(DAY_START_MINUTE, DAY_END_MINUTE * 7, f'end_{event.id}')
         interval = model.NewIntervalVar(start, event.duration_minutes, end, f'interval_{event.id}')
         intervals.append(interval)
@@ -105,18 +114,15 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
             fixed_minute = event.fixed_start_time.hour * 60 + event.fixed_start_time.minute
             model.Add(start_var == fixed_minute)
             
-        # --- NEU: Logik für mehrtägige Events ---
         if event.type in [TaskType.TASK, TaskType.DRIVING]:
             task_duration = event.duration_minutes
             day_window_duration = WORK_DAY_END_MINUTE - WORK_DAY_START_MINUTE
 
             if task_duration <= day_window_duration:
-                # Standardfall: Aufgabe passt in den normalen Tag
                 model.Add(start_var >= WORK_DAY_START_MINUTE)
                 model.Add(end_var <= WORK_DAY_END_MINUTE)
             else:
-                # Sonderfall: Mehrtägiges Event. Ignoriere das 8-22 Uhr Fenster.
-                logging.warning(f"Event '{event.name}' ({task_duration} min) ist zu lang für ein Tagesfenster und wird als mehrtägiges Event behandelt.")
+                logging.warning(f"Event '{event.name}' ({task_duration} min) wird als mehrtägiges Event behandelt.")
     
     for drive_to_id, main_event_id in drive_to_event_map.items():
         model.Add(event_variables[drive_to_id]['end_var'] == event_variables[main_event_id]['start_var'])
@@ -147,7 +153,7 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
             end_minute = start_minute + variables['event'].duration_minutes
             start_time = datetime.combine(base_date, time()) + timedelta(minutes=start_minute)
             end_time = datetime.combine(base_date, time()) + timedelta(minutes=end_minute)
-            results.append(ScheduledSlot(event_id=event_id, name=variables['event'].name, start_time=start_time, end_time=end_time))
+            results.append(ScheduledSlot(event_id=event_id, name=variables['event.name'], start_time=start_time, end_time=end_time))
         results.sort(key=lambda x: x.start_time)
         logging.info(f"CP-SAT Solver hat eine Lösung mit Status {solver.StatusName(status)} gefunden.")
         return results
@@ -155,12 +161,13 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
     logging.error("CP-SAT Solver konnte keine Lösung finden.")
     return None
 
+
 # =========================================================
 # 3. TIER 2: GREEDY-ALGORITHMUS (SCHNELL)
 # =========================================================
 def _solve_with_greedy_algorithm(events: List[Event], home_location: str) -> List[ScheduledSlot] | None:
     """
-    Ein schneller "gieriger" Algorithmus, der Aufgaben priorisiert und sequenziell platziert.
+    Ein schneller "gieriger" Algorithmus. HINWEIS: Unterstützt noch keine Fahrten.
     """
     schedule: Dict[int, str] = {i: "free" for i in range(DAY_START_MINUTE, DAY_END_MINUTE + 1)}
     
