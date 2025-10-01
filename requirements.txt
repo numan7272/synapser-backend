@@ -8,3 +8,4 @@ googlemaps
 requests
 python-multipart
 Pillow
+firebase-admin
