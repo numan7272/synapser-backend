@@ -153,7 +153,8 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
             end_minute = start_minute + variables['event'].duration_minutes
             start_time = datetime.combine(base_date, time()) + timedelta(minutes=start_minute)
             end_time = datetime.combine(base_date, time()) + timedelta(minutes=end_minute)
-            results.append(ScheduledSlot(event_id=event_id, name=variables['event.name'], start_time=start_time, end_time=end_time))
+            # --- KORREKTUR HIER ---
+            results.append(ScheduledSlot(event_id=event_id, name=variables['event'].name, start_time=start_time, end_time=end_time))
         results.sort(key=lambda x: x.start_time)
         logging.info(f"CP-SAT Solver hat eine Lösung mit Status {solver.StatusName(status)} gefunden.")
         return results
