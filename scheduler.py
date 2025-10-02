@@ -190,13 +190,13 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> Dict[str, Any
         results = []
         base_date = today
         for event_id_res, variables_res in event_variables.items():
-             start_minute_total = solver.Value(variables_res['start_var'])
-             day_index = start_minute_total // MINUTES_PER_DAY
-             minute_of_day = start_minute_total % MINUTES_PER_DAY
-             event_date = base_date + timedelta(days=day_index)
-             start_time = datetime.combine(event_date, time()) + timedelta(minutes=minute_of_day)
-             end_time = start_time + timedelta(minutes=variables_res['event'].duration_minutes)
-             results.append(ScheduledSlot(event_id=event_id_res, name=variables_res['event'].name, start_time=start_time, end_time=end_time))
+            start_minute_total = solver.Value(variables_res['start_var'])
+            day_index = start_minute_total // MINUTES_PER_DAY
+            minute_of_day = start_minute_total % MINUTES_PER_DAY
+            event_date = base_date + timedelta(days=day_index)
+            start_time = datetime.combine(event_date, time()) + timedelta(minutes=minute_of_day)
+            end_time = start_time + timedelta(minutes=variables_res['event'].duration_minutes)
+            results.append(ScheduledSlot(event_id=event_id_res, name=variables_res['event'].name, start_time=start_time, end_time=end_time))
         results.sort(key=lambda x: x.start_time)
         return {"status": "success", "schedule": results}
     
@@ -252,7 +252,7 @@ def _solve_with_greedy_algorithm(events: List[Event], home_location: str) -> Dic
         if not placed:
             start_win, end_win = WORK_DAY_START_MINUTE, WORK_DAY_END_MINUTE
             for minute in range(start_win, end_win):
-                 if _try_place_event(schedule, results, event, start_day, minute, end_win, today):
+                if _try_place_event(schedule, results, event, start_day, minute, end_win, today):
                     placed = True
                     break
         
@@ -274,4 +274,3 @@ def _solve_with_greedy_algorithm(events: List[Event], home_location: str) -> Dic
 
     results.sort(key=lambda x: x.start_time)
     return {"status": "success", "schedule": results}
-
