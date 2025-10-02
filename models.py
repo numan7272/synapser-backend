@@ -1,6 +1,6 @@
-# MODELS (FEATURE 51 - MIT AUTHENTIFIZIERUNG)
-# - Fügt Modelle für User-Erstellung, Login, Tokens und ein erweitertes UserProfile hinzu.
-# - Bereinigt das SchedulingRequest-Modell, da die user_id jetzt aus dem Token kommt.
+# MODELS (FEATURE - PLANUNGSFENSTER)
+# - Das `Event`-Modell wurde um `planning_window_start_day` erweitert, um den
+#   frühestmöglichen Planungstag für flexible Aufgaben zu speichern.
 
 from pydantic import BaseModel, Field, EmailStr
 from datetime import datetime
@@ -42,6 +42,7 @@ class Event(BaseModel):
     required_location: Optional[str] = None
     is_weather_dependent: bool = False
     transportation_mode: Optional[TransportationMode] = None
+    planning_window_start_day: Optional[int] = Field(None, description="Tages-Offset ab heute (0=heute), an dem die Planung für diese flexible Aufgabe beginnen darf.")
 
 class ScheduledSlot(BaseModel):
     event_id: str
@@ -54,7 +55,6 @@ class ScheduledSlot(BaseModel):
 # =========================================================
 
 class SchedulingRequest(BaseModel):
-    # user_id wird entfernt, da wir sie aus dem sicheren Token bekommen.
     current_events: List[Event] = []
     new_task_text: str = ""
 
@@ -62,26 +62,15 @@ class SchedulingResponse(BaseModel):
     schedule: List[ScheduledSlot]
     explanation: str
 
-class SleepTimeResponse(BaseModel):
-    first_event_name: str
-    first_event_start_time: datetime
-    recommended_sleep_time: datetime
-    required_sleep_duration_hours: float
-
 # =========================================================
-# 4. AUTHENTIFIZIERUNG & NUTZERPROFIL-MODELLE (NEU/AKTUALISIERT)
+# 4. AUTHENTIFIZIERUNG & NUTZERPROFIL-MODELLE
 # =========================================================
 
 class UserCreate(BaseModel):
-    """Datenmodell für die Nutzer-Registrierung."""
     email: EmailStr
     password: str = Field(..., min_length=8)
 
 class UserProfile(BaseModel):
-    """
-    Das öffentliche Nutzerprofil. Enthält keine sensiblen Daten.
-    Dies ist das Modell, das an den Client zurückgegeben wird.
-    """
     user_id: str = Field(..., description="Die E-Mail des Nutzers, dient als eindeutige ID.")
     email: EmailStr
     occupation: Optional[str] = None
@@ -90,28 +79,41 @@ class UserProfile(BaseModel):
     home_location: str
 
 class UserInDB(UserProfile):
-    """
-    Erweitert das UserProfile um das gehashte Passwort.
-    Dieses Modell wird NUR intern im Backend verwendet und niemals an den Client gesendet.
-    """
     hashed_password: str
 
 class OnboardingRequest(BaseModel):
-    """
-    Definiert die Daten, die das Frontend beim Onboarding sendet, um ein Profil zu aktualisieren.
-    Die user_id wird nicht benötigt, da sie aus dem Token des eingeloggten Nutzers kommt.
-    """
     occupation: Optional[str] = None
     hobbies: List[str] = []
     work_hours: Optional[str] = None
     home_location: str
     
 class Token(BaseModel):
-    """Datenmodell für das Access Token, das an den Client gesendet wird."""
     access_token: str
     token_type: str
 
 class TokenData(BaseModel):
-    """Interne Datenstruktur, um die im JWT-Token gespeicherten Informationen zu validieren."""
     user_id: Optional[str] = None
+
+# =========================================================
+# 5. INTERAKTIVE KONFLIKTLÖSUNG-MODELLE
+# =========================================================
+
+class ConflictInfo(BaseModel):
+    event_id: str
+    name: str
+    conflicting_time: datetime
+
+class ResolutionSuggestion(BaseModel):
+    suggestion_text: str
+    action: str
+    payload: dict
+
+class SchedulingConflictResponse(BaseModel):
+    message: str
+    conflicting_events: List[ConflictInfo]
+    suggestions: List[ResolutionSuggestion]
+    
+class ResolveConflictRequest(BaseModel):
+    original_request: SchedulingRequest
+    chosen_suggestion: ResolutionSuggestion
 
