@@ -1,9 +1,11 @@
-# MODELS (FEATURE - PLANUNGSFENSTER)
-# - Das `Event`-Modell wurde um `planning_window_start_day` erweitert, um den
-#   frühestmöglichen Planungstag für flexible Aufgaben zu speichern.
+# MODELS (FEATURE 61 - INTERAKTIVE KONFLIKTLÖSUNG)
+# - Fügt Modelle für `EventChoice` und `EventChoiceGroup` hinzu, um Mehrdeutigkeiten
+#   bei der Termin-Erkennung (z.B. mehrere Übungsgruppen) strukturiert darzustellen.
+# - Fügt `planning_window_start_day` zum `Event`-Modell hinzu, um flexible Aufgaben
+#   korrekt in der Zukunft zu verorten (z.B. "nächste Woche").
 
 from pydantic import BaseModel, Field, EmailStr
-from datetime import datetime
+from datetime import datetime, date
 from enum import Enum
 from typing import List, Optional
 
@@ -42,7 +44,7 @@ class Event(BaseModel):
     required_location: Optional[str] = None
     is_weather_dependent: bool = False
     transportation_mode: Optional[TransportationMode] = None
-    planning_window_start_day: Optional[int] = Field(None, description="Tages-Offset ab heute (0=heute), an dem die Planung für diese flexible Aufgabe beginnen darf.")
+    planning_window_start_day: int = Field(0, description="Tage-Offset vom heutigen Tag, ab dem diese flexible Aufgabe geplant werden soll (z.B. 7 für 'nächste Woche').")
 
 class ScheduledSlot(BaseModel):
     event_id: str
@@ -101,19 +103,47 @@ class TokenData(BaseModel):
 class ConflictInfo(BaseModel):
     event_id: str
     name: str
-    conflicting_time: datetime
+    conflicting_time: datetime = Field(..., description="Der Zeitpunkt, zu dem der Konflikt auftritt.")
 
 class ResolutionSuggestion(BaseModel):
-    suggestion_text: str
-    action: str
-    payload: dict
+    suggestion_text: str = Field(..., description="Ein für den Nutzer lesbarer Vorschlag.")
+    action: str = Field(..., description="Der Aktionstyp, z.B. 'reschedule_event'.")
+    payload: dict = Field(..., description="Die Daten, die zur Ausführung der Aktion benötigt werden.")
 
 class SchedulingConflictResponse(BaseModel):
     message: str
     conflicting_events: List[ConflictInfo]
     suggestions: List[ResolutionSuggestion]
-    
+
 class ResolveConflictRequest(BaseModel):
     original_request: SchedulingRequest
     chosen_suggestion: ResolutionSuggestion
 
+# =========================================================
+# 6. MODELLE FÜR MEHRDEUTIGKEITEN (FEATURE 61)
+# =========================================================
+
+class EventChoice(BaseModel):
+    """
+    Stellt eine einzelne auswählbare Option dar, z.B. "Übungsgruppe A, 10:00 Uhr".
+    """
+    choice_id: str = Field(..., description="Eindeutige ID für diese Wahlmöglichkeit.")
+    description: str = Field(..., description="Für den Nutzer lesbare Beschreibung der Option.")
+    event_data: Event = Field(..., description="Die vollständigen Event-Daten für diese Option.")
+
+class EventChoiceGroup(BaseModel):
+    """
+    Gruppiert mehrere sich gegenseitig ausschließende EventChoices.
+    z.B. Alle Übungsgruppen für das Fach "Analysis".
+    """
+    group_id: str = Field(..., description="Eindeutige ID für die Entscheidungsgruppe.")
+    title: str = Field(..., description="Titel für die Auswahl, z.B. 'Wähle deine Analysis-Übungsgruppe'.")
+    choices: List[EventChoice] = Field(..., description="Die Liste der verfügbaren Optionen.")
+
+class FileParseResponse(BaseModel):
+    """
+    Strukturierte Antwort nach dem Parsen einer Datei.
+    Kann entweder direkt planbare Events oder Auswahlmöglichkeiten enthalten.
+    """
+    unambiguous_events: List[Event] = Field(..., description="Eindeutige Termine, die direkt geplant werden können.")
+    choices_to_make: List[EventChoiceGroup] = Field(..., description="Gruppen von Entscheidungen, die der Nutzer treffen muss.")

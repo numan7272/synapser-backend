@@ -1,13 +1,13 @@
-# MAIN API (FEATURE 61 - INTERAKTIVE KONFLIKTLÖSUNG)
-# - Implementiert die vollständige Logik zur interaktiven Konfliktlösung.
-# - Enthält den neuen Endpunkt /schedule/resolve-conflict.
-# - Der Endpunkt /schedule/add-with-ai gibt jetzt eine strukturierte 409-Antwort zurück.
+# MAIN API (FINAL - Bugfix JSON Serialization)
+# - Behebt den TypeError "datetime is not JSON serializable", indem bei der
+#   409-Konfliktantwort .model_dump(mode='json') verwendet wird.
 
 import logging
 from fastapi import FastAPI, HTTPException, Depends, APIRouter
 from fastapi.security import OAuth2PasswordRequestForm
 from typing import List
 from datetime import datetime
+import json # Importieren, um den JSON-String zurückzuwandeln
 
 from models import (
     SchedulingRequest, SchedulingResponse, UserCreate, UserProfile, Token, OnboardingRequest, UserInDB,
@@ -89,7 +89,7 @@ async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = De
     """Fügt eine Aufgabe mittels KI hinzu. Erfordert Authentifizierung."""
     parsing_result = await parse_task_with_gemini(request.new_task_text, profile=current_user)
     if not parsing_result["success"]:
-        raise HTTPException(status_code=400, detail=f"Fehler in der KI-Schnittstelle: {parsing_result['error']}")
+        raise HTTPException(status_code=400, detail=f"Fehler in der KI-Schnittstelle: {parsing_result.get('error', 'Unbekannter Fehler')}")
     
     newly_parsed_events = parsing_result["events"]
     all_events = request.current_events + newly_parsed_events
@@ -113,7 +113,10 @@ async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = De
             conflicting_events=conflict_info,
             suggestions=suggestions
         )
-        raise HTTPException(status_code=409, detail=conflict_response.model_dump())
+        
+        # BUGFIX: .model_dump() zu .model_dump(mode='json') geändert, um datetime-Objekte zu serialisieren.
+        # Pydantic wandelt datetime in einen String um, der JSON-kompatibel ist.
+        raise HTTPException(status_code=409, detail=json.loads(conflict_response.model_dump_json()))
 
     if schedule_result["status"] == "success":
         optimized_slots = schedule_result["schedule"]
@@ -182,4 +185,3 @@ async def read_users_me(current_user: UserProfile = Depends(get_current_user)):
 # =========================================================
 app.include_router(auth_router)
 app.include_router(protected_router)
-
