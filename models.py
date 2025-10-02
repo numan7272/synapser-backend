@@ -1,10 +1,14 @@
-from pydantic import BaseModel, Field
+# MODELS (FEATURE 51 - MIT AUTHENTIFIZIERUNG)
+# - Fügt Modelle für User-Erstellung, Login, Tokens und ein erweitertes UserProfile hinzu.
+# - Bereinigt das SchedulingRequest-Modell, da die user_id jetzt aus dem Token kommt.
+
+from pydantic import BaseModel, Field, EmailStr
 from datetime import datetime
 from enum import Enum
-from typing import List
+from typing import List, Optional
 
 # =========================================================
-# 1. ENUMS (Feste Auswahlmöglichkeiten)
+# 1. ENUMS
 # =========================================================
 
 class TaskType(str, Enum):
@@ -17,12 +21,11 @@ class TimePreference(str, Enum):
     AFTERNOON = "afternoon"
     EVENING = "evening"
 
-# NEU: Enum für die verschiedenen Verkehrsmittel
 class TransportationMode(str, Enum):
-    DRIVING = "driving"     # Auto
-    WALKING = "walking"     # Zu Fuß
-    BICYCLING = "bicycling" # Fahrrad
-    TRANSIT = "transit"     # Öffentliche Verkehrsmittel
+    DRIVING = "driving"
+    WALKING = "walking"
+    BICYCLING = "bicycling"
+    TRANSIT = "transit"
 
 # =========================================================
 # 2. KERNSYSTEM-MODELLE
@@ -33,14 +36,12 @@ class Event(BaseModel):
     name: str = Field(..., description="Kurze Beschreibung der Aufgabe.")
     type: TaskType = Field(..., description="Typ der Aufgabe.")
     duration_minutes: int = Field(..., gt=0, description="Dauer in Minuten.")
-    fixed_start_time: datetime | None = None
-    is_interruptible: bool = False
+    fixed_start_time: Optional[datetime] = None
     priority: int = Field(3, ge=1, le=5)
-    preferred_time_block: TimePreference | None = None
-    required_location: str | None = None
+    preferred_time_block: Optional[TimePreference] = None
+    required_location: Optional[str] = None
     is_weather_dependent: bool = False
-    # NEU: Das Verkehrsmittel für diesen Termin
-    transportation_mode: TransportationMode | None = Field(None, description="Gewähltes Verkehrsmittel zum Erreichen des Ortes.")
+    transportation_mode: Optional[TransportationMode] = None
 
 class ScheduledSlot(BaseModel):
     event_id: str
@@ -53,7 +54,7 @@ class ScheduledSlot(BaseModel):
 # =========================================================
 
 class SchedulingRequest(BaseModel):
-    user_id: str
+    # user_id wird entfernt, da wir sie aus dem sicheren Token bekommen.
     current_events: List[Event] = []
     new_task_text: str = ""
 
@@ -68,19 +69,49 @@ class SleepTimeResponse(BaseModel):
     required_sleep_duration_hours: float
 
 # =========================================================
-# 4. ONBOARDING & NUTZERPROFIL-MODELLE
+# 4. AUTHENTIFIZIERUNG & NUTZERPROFIL-MODELLE (NEU/AKTUALISIERT)
 # =========================================================
 
+class UserCreate(BaseModel):
+    """Datenmodell für die Nutzer-Registrierung."""
+    email: EmailStr
+    password: str = Field(..., min_length=8)
+
 class UserProfile(BaseModel):
-    user_id: str
-    occupation: str | None = Field(None, description="Beruf oder Studienfach.")
-    hobbies: List[str] = Field([], description="Liste der Hobbys.")
-    work_hours: str | None = Field(None, description="Typische Arbeitszeiten.")
-    home_location: str = Field(..., description="Der Heimatort des Nutzers.")
+    """
+    Das öffentliche Nutzerprofil. Enthält keine sensiblen Daten.
+    Dies ist das Modell, das an den Client zurückgegeben wird.
+    """
+    user_id: str = Field(..., description="Die E-Mail des Nutzers, dient als eindeutige ID.")
+    email: EmailStr
+    occupation: Optional[str] = None
+    hobbies: List[str] = []
+    work_hours: Optional[str] = None
+    home_location: str
+
+class UserInDB(UserProfile):
+    """
+    Erweitert das UserProfile um das gehashte Passwort.
+    Dieses Modell wird NUR intern im Backend verwendet und niemals an den Client gesendet.
+    """
+    hashed_password: str
 
 class OnboardingRequest(BaseModel):
-    user_id: str
-    occupation: str | None
-    hobbies: List[str]
-    work_hours: str | None
+    """
+    Definiert die Daten, die das Frontend beim Onboarding sendet, um ein Profil zu aktualisieren.
+    Die user_id wird nicht benötigt, da sie aus dem Token des eingeloggten Nutzers kommt.
+    """
+    occupation: Optional[str] = None
+    hobbies: List[str] = []
+    work_hours: Optional[str] = None
     home_location: str
+    
+class Token(BaseModel):
+    """Datenmodell für das Access Token, das an den Client gesendet wird."""
+    access_token: str
+    token_type: str
+
+class TokenData(BaseModel):
+    """Interne Datenstruktur, um die im JWT-Token gespeicherten Informationen zu validieren."""
+    user_id: Optional[str] = None
+
