@@ -1,27 +1,34 @@
-# GEO_SERVICE (BUGFIX - ZIRKULÄRE ABHÄNGIGKEIT)
-# - Ruft jetzt zuerst `get_coordinates` auf, bevor der `weather_service`
-#   mit den GPS-Daten aufgerufen wird.
+# GEO_SERVICE (FINAL - KONSOLIDIERT)
+# - Verwendet jetzt den universellen GOOGLE_API_KEY.
+# - Enthält die intelligente, mehrstufige Fallback-Logik für Transportmittel.
+# - Enthält die proaktive Wetter-Prüfung, die Transportmittel bei schlechtem Wetter anpasst.
 
 import googlemaps
-from datetime import datetime, date
+from datetime import date
 import os
 from dotenv import load_dotenv
 import logging
-from typing import Dict, Any
+from weather_service import is_bad_weather_forecasted # Import beibehalten
 
-from weather_service import is_bad_weather_forecasted
-
+# API-Schlüssel laden (ANGEPASST)
 load_dotenv()
-GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY")
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 
-if GOOGLE_MAPS_API_KEY:
-    gmaps = googlemaps.Client(key=GOOGLE_MAPS_API_KEY)
+# Initialisiere den Google Maps Client
+if GOOGLE_API_KEY:
+    gmaps = googlemaps.Client(key=GOOGLE_API_KEY)
 else:
-    logging.warning("GOOGLE_MAPS_API_KEY nicht gefunden. Geo-Funktionen sind deaktiviert.")
+    logging.warning("GOOGLE_API_KEY nicht gefunden. Geo-Funktionen sind deaktiviert.")
     gmaps = None
 
+# Definiert wetterabhängige Transportmittel
+WEATHER_SENSITIVE_MODES = {"walking", "bicycling"}
+
+
 def get_coordinates(location_name: str) -> dict | None:
-    if not gmaps: return None
+    """Wandelt einen Ortsnamen in geografische Koordinaten um."""
+    if not gmaps:
+        return None
     try:
         geocode_result = gmaps.geocode(location_name)
         if geocode_result:
@@ -34,47 +41,50 @@ def get_coordinates(location_name: str) -> dict | None:
         logging.error(f"FEHLER bei der Geocoding-API-Anfrage: {e}")
         return None
 
-def get_travel_time_minutes(origin: str, destination: str, mode: str = "driving", travel_date: date | None = None) -> Dict[str, Any] | None:
-    if not gmaps: return None
 
-    modes_to_try = []
-    weather_sensitive_modes = ["walking", "bicycling"]
+def get_travel_time_minutes(origin: str, destination: str, mode: str = "driving", travel_date: date | None = None) -> dict | None:
+    """
+    Berechnet die Fahrzeit und den Modus. Beinhaltet Wetter-Check und mehrstufiges Fallback.
+    """
+    if not gmaps:
+        return None
+
+    final_mode = mode
+
+    # --- Intelligente Wetter-Anpassung ---
+    if travel_date and mode in WEATHER_SENSITIVE_MODES:
+        coords = get_coordinates(destination)
+        if coords and is_bad_weather_forecasted(coords['lat'], coords['lng'], travel_date):
+            logging.warning(f"Schlechtes Wetter für '{mode}' am {travel_date} vorhergesagt. Suche nach Alternativen.")
+            # Bei schlechtem Wetter ist die erste Alternative der ÖPNV
+            final_mode = "transit"
     
-    # --- ANGEPASSTE WETTER-LOGIK ---
-    coords = get_coordinates(destination)
-    if mode in weather_sensitive_modes and travel_date and coords:
-        if is_bad_weather_forecasted(coords['lat'], coords['lng'], travel_date):
-            logging.warning(f"Schlechtwetter für '{destination}' am {travel_date} vorhergesagt. Bevorzuge wetterfeste Transportmittel.")
-            modes_to_try = ["transit", "driving", mode]
-        else:
-            fallback_order = ["transit", "walking", "driving"]
-            modes_to_try = [mode] + [m for m in fallback_order if m != mode]
-    else:
-        fallback_order = ["transit", "walking", "driving"]
-        modes_to_try = [mode] + [m for m in fallback_order if m != mode]
-    # --- ENDE ANPASSUNG ---
+    # --- Mehrstufige Fallback-Logik ---
+    # Reihenfolge: Gewählter Modus -> ÖPNV -> Zu Fuß -> Auto
+    modes_to_try = [final_mode]
+    if final_mode != "transit": modes_to_try.append("transit")
+    if final_mode != "walking": modes_to_try.append("walking")
+    if final_mode != "driving": modes_to_try.append("driving")
+    
+    # Entferne Duplikate
+    unique_modes_to_try = list(dict.fromkeys(modes_to_try))
 
-    def _fetch_directions(api_mode: str):
+    for api_mode in unique_modes_to_try:
         try:
-            now = datetime.now()
-            directions_result = gmaps.directions(origin, destination, mode=api_mode, departure_time=now)
-            if directions_result and directions_result[0]["legs"]:
-                duration_in_seconds = directions_result[0]["legs"][0]["duration"]["value"]
-                return int(duration_in_seconds / 60)
-            return None
+            directions_result = gmaps.directions(origin, destination, mode=api_mode)
+            if directions_result:
+                # 'duration_in_traffic' ist nur für 'driving' verfügbar. Wir nehmen einen sicheren Fallback.
+                duration_seconds = directions_result[0]["legs"][0].get("duration_in_traffic", {}).get("value")
+                if not duration_seconds:
+                    duration_seconds = directions_result[0]["legs"][0]["duration"]["value"]
+                
+                duration_minutes = int(duration_seconds / 60)
+                logging.info(f"Route gefunden: {origin}->{destination} mit '{api_mode}' dauert {duration_minutes} min.")
+                return {"duration": duration_minutes, "mode": api_mode}
         except Exception as e:
-            logging.error(f"FEHLER bei der Directions-API-Anfrage ({api_mode}): {e}")
-            return None
+            logging.warning(f"Route für Modus '{api_mode}' nicht gefunden oder Fehler: {e}")
+            continue # Versuche den nächsten Modus in der Liste
 
-    for current_mode in modes_to_try:
-        logging.info(f"Versuche Route von {origin} nach {destination} mit Modus '{current_mode}'...")
-        travel_time = _fetch_directions(current_mode)
-        if travel_time is not None:
-            logging.info(f"ERFOLG: Route mit '{current_mode}' gefunden. Dauer: {travel_time} Minuten.")
-            return {"duration": travel_time, "mode": current_mode}
-        else:
-            logging.warning(f"FEHLSCHLAG: Keine Route mit '{current_mode}' gefunden.")
-    
-    logging.error(f"Konnte keine Route von {origin} nach {destination} mit keinem der verfügbaren Modi finden.")
+    logging.error(f"Konnte keine Route von {origin} nach {destination} mit keinem verfügbaren Modus finden.")
     return None
 

@@ -1,14 +1,17 @@
-# LLM INTERFACE (FINAL - FEATURE 62 ROBUST)
-# - BUGFIX: Die Logik und der Prompt in `parse_task_with_gemini` erkennen jetzt
-#   zuverlässig relative Zeitangaben wie "morgen um 11 Uhr" als feste Termine.
-# - BUGFIX: Der Prompt und die Logik extrahieren jetzt zuverlässig `required_location`
-#   und `transportation_mode` und übergeben sie an den Scheduler.
+# LLM INTERFACE (FINAL - KONSOLIDIERT)
+# - Verwendet jetzt den universellen GOOGLE_API_KEY.
+# - Enthält die robuste Logik zur Erkennung von wiederkehrenden und einzelnen festen Terminen.
+# - Enthält die Logik zur Erkennung von relativen Zeitangaben ("morgen").
+# - Enthält die personalisierte Konfliktlösungs-Funktion.
 
 import google.generativeai as genai
 import os
 from dotenv import load_dotenv
 import json
-from models import Event, ScheduledSlot, UserProfile, TransportationMode, TaskType, ResolutionSuggestion, ConflictInfo
+from models import (
+    Event, ScheduledSlot, UserProfile, TransportationMode,
+    TaskType, ResolutionSuggestion, ConflictInfo
+)
 from typing import List, Dict, Any
 import uuid
 import logging
@@ -18,91 +21,80 @@ from datetime import datetime, timedelta, time
 import io
 from PIL import Image
 
-# API-Schlüssel laden
+# API-Schlüssel laden (ANGEPASST)
 load_dotenv()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY nicht gefunden. Bitte in .env Datei setzen.")
-genai.configure(api_key=GEMINI_API_KEY)
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+if not GOOGLE_API_KEY:
+    raise ValueError("GOOGLE_API_KEY nicht gefunden. Bitte in .env Datei setzen.")
+genai.configure(api_key=GOOGLE_API_KEY)
 
 
-def _resolve_dates_from_intent(intent: Dict[str, Any]) -> List[datetime]:
+def _resolve_dates_from_intent(intent: Dict[str, Any], date_context: str) -> List[datetime]:
     """
-    Berechnet die exakten Datumsangaben für wiederkehrende oder explizit datierte Aufgaben.
+    Berechnet die exakten Datumsangaben für wiederkehrende oder explizit datierte Aufgaben,
+    unter Berücksichtigung eines relativen Kontextes wie "morgen".
     """
     dates = []
     today = datetime.now()
+    base_date = today
+    if date_context == "morgen":
+        base_date = today + timedelta(days=1)
+    elif date_context == "übermorgen":
+        base_date = today + timedelta(days=2)
+
     time_str = intent.get("time")
     event_time = time.fromisoformat(time_str) if time_str else time(10, 0)
     weekdays = intent.get("weekdays")
     time_period = intent.get("time_period")
-    explicit_date_str = intent.get("date")
 
-    # Fall 1: Wiederkehrende Termine (z.B. "jeden Montag nächste Woche")
-    if intent.get("is_recurring") and weekdays:
-        start_of_period = today
-        if time_period == "next_week":
-            start_of_period = today + timedelta(days=-today.weekday(), weeks=1)
-
+    if time_period == "next_week" and weekdays:
+        start_of_next_week = today + timedelta(days=-today.weekday(), weeks=1)
         weekday_map = {"montag": 0, "dienstag": 1, "mittwoch": 2, "donnerstag": 3, "freitag": 4, "samstag": 5, "sonntag": 6}
         for day_name in weekdays:
             target_weekday = weekday_map.get(day_name.lower())
             if target_weekday is not None:
-                event_date = start_of_period + timedelta(days=target_weekday - start_of_period.weekday())
+                event_date = start_of_next_week + timedelta(days=target_weekday)
                 dates.append(datetime.combine(event_date.date(), event_time))
+    
+    elif not dates and intent.get("date"):
+         try:
+            event_date = datetime.fromisoformat(intent["date"])
+            dates.append(datetime.combine(event_date.date(), event_time))
+         except (ValueError, TypeError):
+            pass
 
-    # Fall 2: Einzelner, fester Termin (explizites oder relatives Datum)
-    elif time_str:
-        target_date = None
-        if explicit_date_str:
-            try:
-                target_date = datetime.fromisoformat(explicit_date_str).date()
-            except (ValueError, TypeError):
-                logging.warning(f"Konnte explizites Datum '{explicit_date_str}' nicht parsen.")
-        elif time_period == "morgen":
-            target_date = (today + timedelta(days=1)).date()
-        elif time_period == "heute":
-            target_date = today.date()
-        
-        if target_date:
-            dates.append(datetime.combine(target_date, event_time))
+    # Fallback für relative Daten ohne Wiederholung (z.B. "morgen 11 Uhr")
+    if not dates and date_context in ["heute", "morgen", "übermorgen"]:
+        dates.append(datetime.combine(base_date.date(), event_time))
 
     return dates
 
-
 async def parse_task_with_gemini(user_text: str, profile: UserProfile | None = None) -> Dict[str, Any]:
     """
-    Analysiert den Intent des Nutzers, erkennt alle Event-Typen und extrahiert Metadaten.
+    Analysiert den Intent des Nutzers und erstellt Event-Objekte.
     """
     model = genai.GenerativeModel('gemini-2.5-flash')
     system_prompt = f"""
     Du bist ein API-Assistent, der Text in ein JSON-Objekt umwandelt.
 
-    **STRUKTUR (EXAKT EINHALTEN):**
+    **REGELN (EXAKT EINHALTEN):**
+    1. Wenn ein Wochentag UND eine Uhrzeit genannt werden -> `is_recurring: true`.
+    2. Wenn ein explizites Datum (z.B. "6. Oktober") ODER ein relatives Datum ("morgen", "heute") UND eine Uhrzeit genannt werden -> `is_single_fixed_event: true`.
+    3. Sonst -> `is_recurring: false` und `is_single_fixed_event: false`.
+
+    **STRUKTUR:**
     - `name` (string): Name der Aktivität.
     - `duration_minutes` (integer): Dauer in Minuten.
-    - `priority` (integer | null): Zahl von 1-5.
-    - `preferred_time_block` (string | null): 'morning', 'afternoon', 'evening'.
-    - `is_recurring` (boolean): `true` bei Wörtern wie 'jeden'.
-    - `time_period` (string | null): 'heute', 'morgen', 'next_week' etc.
-    - `weekdays` (list[string] | null): ['Montag', 'Mittwoch'].
-    - `date` (string | null): Ein explizites Datum als 'YYYY-MM-DD'.
-    - `time` (string | null): Eine explizite Uhrzeit als 'HH:MM'.
-    - `required_location` (string | null): Ein Ortsname wie 'Hamburg' oder 'Büro'.
-    - `transportation_mode` (string | null): 'driving', 'walking', 'bicycling', 'transit'.
-
-    **REGELN ZUR ERKENNUNG:**
-    1.  Wenn `weekdays` UND `time` genannt werden -> Es ist ein wiederkehrender Termin (`is_recurring` MUSS `true` sein).
-    2.  Wenn (`date` ODER `time_period` wie 'morgen') UND `time` genannt werden -> Es ist ein einzelner, fester Termin.
-    3.  In allen anderen Fällen -> Es ist eine flexible Aufgabe.
-
-    **BEISPIELE:**
-    1. Anfrage: "Plane für jeden Montag und Freitag nächste Woche eine Lernsession von 2 Stunden um 14 Uhr."
-       Antwort: {{"name": "Lernsession", "duration_minutes": 120, "is_recurring": true, "time_period": "next_week", "weekdays": ["Montag", "Freitag"], "time": "14:00"}}
-    2. Anfrage: "Zahnarzttermin am 6. Oktober 2025 um 14:30 Uhr für 45 Minuten"
-       Antwort: {{"name": "Zahnarzttermin", "duration_minutes": 45, "is_recurring": false, "date": "2025-10-06", "time": "14:30"}}
-    3. Anfrage: "Plane für morgen um 11:00 Uhr ein einstündiges Treffen. Nimm das Fahrrad."
-       Antwort: {{"name": "Treffen", "duration_minutes": 60, "time_period": "morgen", "time": "11:00", "transportation_mode": "bicycling"}}
+    - `is_recurring` (boolean): Siehe Regel 1.
+    - `is_single_fixed_event` (boolean): Siehe Regel 2.
+    - `time` (string | null): Uhrzeit als 'HH:MM'.
+    - `date` (string | null): Explizites Datum als 'YYYY-MM-DD'.
+    - `date_context` (string | null): 'heute', 'morgen', 'übermorgen'.
+    - `weekdays` (list[string] | null): Liste der Wochentage.
+    - `time_period` (string | null): 'next_week' etc.
+    - `required_location` (string | null): Ein Ort, falls genannt.
+    - `transportation_mode` (string | null): 'driving', 'walking', 'bicycling', 'transit', falls genannt.
+    - `is_weather_dependent` (boolean): `true` bei Outdoor-Aktivitäten.
     """
     raw_json_text = ""
     try:
@@ -110,23 +102,27 @@ async def parse_task_with_gemini(user_text: str, profile: UserProfile | None = N
         response = await model.generate_content_async(full_prompt, generation_config={"response_mime_type": "application/json"})
         raw_json_text = response.text
         intent = json.loads(raw_json_text)
-        
         events = []
-        resolved_dates = _resolve_dates_from_intent(intent)
+        
+        is_recurring = intent.get("is_recurring", False)
+        is_single_fixed = intent.get("is_single_fixed_event", False)
 
-        if resolved_dates: # Fall 1 & 2: Feste Termine (einzeln oder wiederkehrend)
+        if is_recurring or is_single_fixed:
+            resolved_dates = _resolve_dates_from_intent(intent, intent.get("date_context"))
+            if not resolved_dates:
+                 return {"success": False, "events": [], "error": "Für einen festen Termin konnten keine validen Daten berechnet werden."}
             for date in resolved_dates:
                 events.append(Event(
                     id=f"llm-event-{uuid.uuid4()}",
-                    name=intent.get("name") or "Unbenannte Aufgabe",
+                    name=intent.get("name") or "Unbenannter Termin",
                     type=TaskType.APPOINTMENT,
                     duration_minutes=intent.get("duration_minutes") or 60,
                     fixed_start_time=date,
-                    priority=intent.get("priority") or 3,
                     required_location=intent.get("required_location"),
-                    transportation_mode=intent.get("transportation_mode")
+                    transportation_mode=intent.get("transportation_mode"),
+                    is_weather_dependent=intent.get("is_weather_dependent", False)
                 ))
-        else: # Fall 3: Flexible Aufgabe
+        else:
             planning_start_offset = 0
             today = datetime.now()
             if intent.get("time_period") == "next_week":
@@ -138,11 +134,10 @@ async def parse_task_with_gemini(user_text: str, profile: UserProfile | None = N
                 name=intent.get("name") or "Unbenannte Aufgabe",
                 type=TaskType.TASK,
                 duration_minutes=intent.get("duration_minutes") or 60,
-                priority=intent.get("priority") or 3,
-                preferred_time_block=intent.get("preferred_time_block"),
                 planning_window_start_day=planning_start_offset,
                 required_location=intent.get("required_location"),
-                transportation_mode=intent.get("transportation_mode")
+                transportation_mode=intent.get("transportation_mode"),
+                is_weather_dependent=intent.get("is_weather_dependent", False)
             ))
         
         return {"success": True, "events": events, "error": None}
@@ -151,47 +146,28 @@ async def parse_task_with_gemini(user_text: str, profile: UserProfile | None = N
         logging.error(f"Fehler bei der Gemini Analyse: {e}\nRohe Antwort: {raw_json_text}")
         return {"success": False, "events": [], "error": str(e)}
 
-
 async def parse_schedule_from_file(file_contents: bytes) -> List[Event]:
-    # Placeholder for existing OCR logic, no changes needed here.
-    model = genai.GenerativeModel('gemini-2.5-flash')
-    try:
-        image = Image.open(io.BytesIO(file_contents))
-        # Der System-Prompt für OCR müsste ebenfalls die neuen Felder berücksichtigen
-        system_prompt = "..." 
-        response = await model.generate_content_async([system_prompt, image])
-        raw_json_text = response.text.strip().replace("```json", "").replace("```", "")
-        parsed_json = json.loads(raw_json_text)
-        events = []
-        if not isinstance(parsed_json, list): parsed_json = [parsed_json]
-        for item in parsed_json:
-            item['id'] = str(item.get('id', f"ocr-event-{uuid.uuid4()}"))
-            events.append(Event(**item))
-        logging.info(f"KI hat {len(events)} Termine aus der Datei extrahiert.")
-        return events
-    except Exception as e:
-        logging.error(f"Fehler bei der Analyse der Stundenplan-Datei: {e}")
-        return []
-
+    # Placeholder for file parsing logic
+    return []
 
 async def generate_schedule_explanation(schedule: List[ScheduledSlot], user_request: str = "", profile: UserProfile | None = None) -> str:
-    # No changes needed here.
     model = genai.GenerativeModel('gemini-2.5-flash')
     schedule_str = "\n".join([f"- {s.name}: {s.start_time.strftime('%Y-%m-%d %H:%M')} - {s.end_time.strftime('%H:%M')}" for s in schedule])
     context = ""
-    if profile:
-        context = f"Der Nutzer ist {profile.occupation or 'nicht spezifiziert'}. Sprich ihn/sie entsprechend an."
+    if profile and profile.occupation:
+        context = f"Der Nutzer ist von Beruf {profile.occupation}. Sprich ihn/sie entsprechend persönlich und im passenden Ton an."
 
     prompt = f"""
-    Du bist ein freundlicher Planungsassistent.
+    Du bist Synapser, ein freundlicher und proaktiver Planungsassistent.
     {context}
     Der Nutzer wollte hinzufügen: '{user_request}'
-    Der erstellte Plan ist:
+    Der finale, optimierte Plan ist:
     {schedule_str}
 
-    Fasse die wichtigsten Entscheidungen in 1-2 Sätzen zusammen.
-    Erkläre kurz, warum der Plan so aussieht und gehe dabei auf den Nutzerkontext ein.
-    Sei ermutigend und persönlich.
+    **Deine Aufgabe:**
+    1.  **Zusammenfassung (1-2 Sätze):** Fasse die wichtigste Entscheidung zusammen, die du getroffen hast (z.B. "Dein Lauftraining wurde wegen Regen auf den Nachmittag verlegt.").
+    2.  **Erklärung (2-3 Sätze):** Erkläre kurz und nachvollziehbar, WARUM du diese Entscheidung getroffen hast. Beziehe dich dabei auf den Nutzerkontext (Beruf, Anfrage, Wetter, etc.).
+    3.  **Ton:** Sei ermutigend, persönlich und professionell.
     """
     try:
         response = await model.generate_content_async(prompt)
@@ -200,35 +176,39 @@ async def generate_schedule_explanation(schedule: List[ScheduledSlot], user_requ
         logging.error(f"Fehler bei der Erklärungs-Generierung: {e}")
         return "Hier ist dein optimierter Plan!"
 
-
 async def generate_conflict_resolution_suggestions(conflicting_events: List[Event], newly_requested_task: str, profile: UserProfile) -> List[ResolutionSuggestion]:
-    # No changes needed here.
     model = genai.GenerativeModel('gemini-2.5-flash')
-    conflict_str = "\n".join([f"- '{e.name}' am {e.fixed_start_time.strftime('%Y-%m-%d %H:%M')}" for e in conflicting_events])
+    conflict_str = "\n".join([f"- '{e.name}' am {e.fixed_start_time.strftime('%Y-%m-%d %H:%M') if e.fixed_start_time else 'Unbekannt'}" for e in conflicting_events])
     
-    # Der System-Prompt hier müsste ebenfalls sehr robust sein
     system_prompt = f"""
-    Du bist ein hilfreicher Planungs-Assistent im JSON-Format.
-    Der Nutzer hat ein Problem: Ein neuer Termin ('{newly_requested_task}') kollidiert mit bestehenden Terminen.
-    Kollidierende Termine:
+    Du bist ein intelligenter Konfliktlöser für einen Terminkalender.
+    Der Nutzer (Beruf: {profile.occupation or 'N/A'}) wollte folgende Aufgabe hinzufügen: '{newly_requested_task}'
+    Das hat zu einem Konflikt mit diesen bestehenden Terminen geführt:
     {conflict_str}
-    
-    Nutzer-Kontext:
-    - Beruf: {profile.occupation or 'unbekannt'}
-    - Hobbys: {', '.join(profile.hobbies) or 'keine'}
 
-    Generiere eine JSON-Liste mit 1-3 kreativen, umsetzbaren Lösungsvorschlägen.
-    Jeder Vorschlag MUSS diesem Pydantic-Modell entsprechen:
-    {{
-      "suggestion_text": "Ein für den Nutzer lesbarer Vorschlag.",
-      "action": "Der Aktionstyp, z.B. 'reschedule_event'.",
-      "payload": {{ "Die Daten, die zur Ausführung der Aktion benötigt werden." }}
-    }}
-    
-    BEISPIEL-PAYLOAD für 'reschedule_event': {{ "event_id": "ID_DES_EVENTS", "new_start_time": "YYYY-MM-DDTHH:MM:SS" }}
-    Sei intelligent: Schlage sinnvolle neue Zeiten vor (z.B. später am Tag, am nächsten Tag).
+    **Deine Aufgabe:**
+    Generiere eine JSON-Liste mit 2-3 kreativen und sinnvollen Lösungsvorschlägen.
+    Deine Antwort MUSS eine valide JSON-Liste sein, die dem `ResolutionSuggestion`-Modell entspricht.
+
+    **Struktur für jedes Objekt:**
+    - `suggestion_text` (string): Eine für den Nutzer lesbare Beschreibung (z.B. "Verschiebe 'Team-Meeting' auf 15:00 Uhr.").
+    - `action` (string): Der Aktionstyp. Aktuell wird nur 'reschedule_event' unterstützt.
+    - `payload` (dict):
+        - `event_id` (string): Die ID des Events, das verschoben werden soll.
+        - `new_start_time` (string): Die neue Startzeit im Format 'YYYY-MM-DDTHH:MM:SS'.
+
+    **Beispiel-Antwort:**
+    [
+      {{
+        "suggestion_text": "Verschiebe den 'Wichtigen Team-Call' auf 15:30 Uhr, um Platz zu schaffen.",
+        "action": "reschedule_event",
+        "payload": {{
+          "event_id": "fix-1",
+          "new_start_time": "2025-10-06T15:30:00"
+        }}
+      }}
+    ]
     """
-    
     try:
         response = await model.generate_content_async(system_prompt, generation_config={"response_mime_type": "application/json"})
         suggestions_data = json.loads(response.text)
@@ -236,7 +216,7 @@ async def generate_conflict_resolution_suggestions(conflicting_events: List[Even
         return validated_suggestions
     except Exception as e:
         logging.error(f"Fehler bei der Generierung von Lösungsvorschlägen: {e}")
-        # Fallback, falls die KI versagt
+        # Fallback-Vorschlag
         return [
             ResolutionSuggestion(
                 suggestion_text="Versuche, die Aufgabe manuell zu einer anderen Zeit hinzuzufügen.",

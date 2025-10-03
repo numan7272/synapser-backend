@@ -1,8 +1,10 @@
-# MAIN API (FEATURE 62 - ROBUSTHEIT)
-# - Fügt eine Validierung hinzu, die sicherstellt, dass ein `home_location`
-#   gesetzt ist, bevor eine Planung mit Fahrzeiten versucht wird.
+# MAIN API (FINAL - CLOUD READY)
+# - Enthält alle Features (Auth, Konfliktlösung, Wetter-Intelligenz).
+# - Liest den PORT dynamisch aus der Umgebungsvariable, um in Cloud-Umgebungen zu laufen.
 
 import logging
+import os
+import uvicorn
 from fastapi import FastAPI, HTTPException, Depends, APIRouter
 from fastapi.security import OAuth2PasswordRequestForm
 from typing import List
@@ -44,7 +46,7 @@ async def register_user(user: UserCreate):
     user_in_db = UserInDB(
         user_id=user_email_lower,
         email=user_email_lower,
-        home_location="Nicht festgelegt", # Standardwert bei Registrierung
+        home_location="Nicht festgelegt",
         hashed_password=hashed_password
     )
     user_data_to_save = user_in_db.model_dump()
@@ -86,22 +88,20 @@ async def submit_onboarding(request: OnboardingRequest, current_user: UserProfil
 @protected_router.post("/schedule/add-with-ai", response_model=SchedulingResponse)
 async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = Depends(get_current_user)):
     """Fügt eine Aufgabe mittels KI hinzu. Erfordert Authentifizierung."""
-    parsing_result = await parse_task_with_gemini(request.new_task_text, profile=current_user)
-    if not parsing_result["success"]:
-        raise HTTPException(status_code=400, detail=f"Fehler in der KI-Schnittstelle: {parsing_result['error']}")
     
-    newly_parsed_events = parsing_result["events"]
+    # --- SICHERHEITS-CHECK: HOME LOCATION ---
+    parsing_result_precheck = await parse_task_with_gemini(request.new_task_text, profile=current_user)
+    if not parsing_result_precheck["success"]:
+        raise HTTPException(status_code=400, detail=f"Fehler in der KI-Schnittstelle: {parsing_result_precheck['error']}")
     
-    # --- NEUER SICHERHEITS-CHECK ---
-    # Prüft, ob ein home_location gesetzt ist, wenn eine Aufgabe einen Ort hat.
-    task_requires_location = any(event.required_location for event in newly_parsed_events)
-    if task_requires_location and (not current_user.home_location or current_user.home_location == "Nicht festgelegt"):
-        raise HTTPException(
-            status_code=400,
-            detail="Um eine Aufgabe mit Standort zu planen, setze bitte zuerst deinen Heimatstandort in deinem Profil."
-        )
-    # --- ENDE SICHERHEITS-CHECK ---
-    
+    for event in parsing_result_precheck["events"]:
+        if event.required_location and current_user.home_location == "Nicht festgelegt":
+            raise HTTPException(
+                status_code=400,
+                detail="Bitte lege zuerst deinen Heimatstandort im Onboarding fest, bevor du Aufgaben mit Orten planst."
+            )
+            
+    newly_parsed_events = parsing_result_precheck["events"]
     all_events = request.current_events + newly_parsed_events
     
     schedule_result = generate_optimized_schedule(all_events, current_user.home_location)
@@ -142,7 +142,6 @@ async def resolve_conflict(request: ResolveConflictRequest, current_user: UserPr
     original_req = request.original_request
     suggestion = request.chosen_suggestion
 
-    # Rekonstruiere die ursprüngliche Aufgabenliste
     parsing_result = await parse_task_with_gemini(original_req.new_task_text, profile=current_user)
     if not parsing_result["success"]:
         raise HTTPException(status_code=400, detail="Die ursprüngliche Aufgabe konnte nicht erneut analysiert werden.")
@@ -150,7 +149,6 @@ async def resolve_conflict(request: ResolveConflictRequest, current_user: UserPr
     newly_parsed_events = parsing_result["events"]
     all_events = original_req.current_events + newly_parsed_events
 
-    # Wende die vom Nutzer gewählte Lösung an
     if suggestion.action == "reschedule_event":
         event_id_to_move = suggestion.payload.get("event_id")
         new_start_time_str = suggestion.payload.get("new_start_time")
@@ -161,7 +159,7 @@ async def resolve_conflict(request: ResolveConflictRequest, current_user: UserPr
         for event in all_events:
             if event.id == event_id_to_move:
                 event.fixed_start_time = datetime.fromisoformat(new_start_time_str)
-                event.type = TaskType.APPOINTMENT # Sicherstellen, dass es als fester Termin behandelt wird
+                event.type = TaskType.APPOINTMENT
                 event_found = True
                 break
         if not event_found:
@@ -169,7 +167,6 @@ async def resolve_conflict(request: ResolveConflictRequest, current_user: UserPr
     else:
         raise HTTPException(status_code=400, detail=f"Aktion '{suggestion.action}' wird nicht unterstützt.")
 
-    # Starte den Scheduler mit der modifizierten Liste erneut
     schedule_result = generate_optimized_schedule(all_events, current_user.home_location)
     if schedule_result["status"] == "success":
         optimized_slots = schedule_result["schedule"]
@@ -178,7 +175,6 @@ async def resolve_conflict(request: ResolveConflictRequest, current_user: UserPr
         explanation = await generate_schedule_explanation(optimized_slots, f"Konflikt gelöst: {original_req.new_task_text}", profile=current_user)
         return SchedulingResponse(schedule=optimized_slots, explanation=explanation)
     else:
-        # Falls die Lösung wider Erwarten zu einem neuen Konflikt führt
         raise HTTPException(status_code=409, detail="Die gewählte Lösung hat ebenfalls zu einem Konflikt geführt.")
 
 @protected_router.get("/me", response_model=UserProfile)
@@ -192,3 +188,9 @@ async def read_users_me(current_user: UserProfile = Depends(get_current_user)):
 app.include_router(auth_router)
 app.include_router(protected_router)
 
+# =========================================================
+# CLOUD RUN START-LOGIK
+# =========================================================
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)
