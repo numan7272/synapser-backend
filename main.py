@@ -1,13 +1,12 @@
-# MAIN API (FINAL - Bugfix JSON Serialization)
-# - Behebt den TypeError "datetime is not JSON serializable", indem bei der
-#   409-Konfliktantwort .model_dump(mode='json') verwendet wird.
+# MAIN API (FEATURE 62 - ROBUSTHEIT)
+# - Fügt eine Validierung hinzu, die sicherstellt, dass ein `home_location`
+#   gesetzt ist, bevor eine Planung mit Fahrzeiten versucht wird.
 
 import logging
 from fastapi import FastAPI, HTTPException, Depends, APIRouter
 from fastapi.security import OAuth2PasswordRequestForm
 from typing import List
 from datetime import datetime
-import json # Importieren, um den JSON-String zurückzuwandeln
 
 from models import (
     SchedulingRequest, SchedulingResponse, UserCreate, UserProfile, Token, OnboardingRequest, UserInDB,
@@ -45,7 +44,7 @@ async def register_user(user: UserCreate):
     user_in_db = UserInDB(
         user_id=user_email_lower,
         email=user_email_lower,
-        home_location="Nicht festgelegt",
+        home_location="Nicht festgelegt", # Standardwert bei Registrierung
         hashed_password=hashed_password
     )
     user_data_to_save = user_in_db.model_dump()
@@ -89,9 +88,20 @@ async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = De
     """Fügt eine Aufgabe mittels KI hinzu. Erfordert Authentifizierung."""
     parsing_result = await parse_task_with_gemini(request.new_task_text, profile=current_user)
     if not parsing_result["success"]:
-        raise HTTPException(status_code=400, detail=f"Fehler in der KI-Schnittstelle: {parsing_result.get('error', 'Unbekannter Fehler')}")
+        raise HTTPException(status_code=400, detail=f"Fehler in der KI-Schnittstelle: {parsing_result['error']}")
     
     newly_parsed_events = parsing_result["events"]
+    
+    # --- NEUER SICHERHEITS-CHECK ---
+    # Prüft, ob ein home_location gesetzt ist, wenn eine Aufgabe einen Ort hat.
+    task_requires_location = any(event.required_location for event in newly_parsed_events)
+    if task_requires_location and (not current_user.home_location or current_user.home_location == "Nicht festgelegt"):
+        raise HTTPException(
+            status_code=400,
+            detail="Um eine Aufgabe mit Standort zu planen, setze bitte zuerst deinen Heimatstandort in deinem Profil."
+        )
+    # --- ENDE SICHERHEITS-CHECK ---
+    
     all_events = request.current_events + newly_parsed_events
     
     schedule_result = generate_optimized_schedule(all_events, current_user.home_location)
@@ -103,7 +113,6 @@ async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = De
             newly_requested_task=request.new_task_text,
             profile=current_user
         )
-        # Stelle sicher, dass nur Events mit einer Zeit in die Info kommen
         conflict_info = [
             ConflictInfo(event_id=event.id, name=event.name, conflicting_time=event.fixed_start_time) 
             for event in conflicting_events if event.fixed_start_time
@@ -113,10 +122,7 @@ async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = De
             conflicting_events=conflict_info,
             suggestions=suggestions
         )
-        
-        # BUGFIX: .model_dump() zu .model_dump(mode='json') geändert, um datetime-Objekte zu serialisieren.
-        # Pydantic wandelt datetime in einen String um, der JSON-kompatibel ist.
-        raise HTTPException(status_code=409, detail=json.loads(conflict_response.model_dump_json()))
+        raise HTTPException(status_code=409, detail=conflict_response.model_dump(mode='json'))
 
     if schedule_result["status"] == "success":
         optimized_slots = schedule_result["schedule"]
@@ -185,3 +191,4 @@ async def read_users_me(current_user: UserProfile = Depends(get_current_user)):
 # =========================================================
 app.include_router(auth_router)
 app.include_router(protected_router)
+
