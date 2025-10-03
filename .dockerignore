@@ -1,0 +1,13 @@
+Ignoriere das virtuelle Environment
+.venv/
+venv/
+
+Ignoriere Python Cache-Dateien
+pycache/
+*.pyc
+
+Ignoriere Git-Verzeichnis
+.git/
+
+Ignoriere lokale Konfigurationsdateien
+.env
