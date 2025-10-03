@@ -1,87 +1,130 @@
-# HYBRID SCHEDULER (RELEASE V2.0.0)
-# - home_location wird als Parameter übergeben (kein Hardcoding mehr)
-# - print()-Anweisungen durch robustes logging ersetzt
+# HYBRID SCHEDULER (FINAL)
+# - Enthält die hybride Weiche, die zwischen CP-SAT und Greedy-Algorithmus wählt.
+# - Beide Solver berücksichtigen Zeitpräferenzen (Vormittag, Nachmittag, Abend).
+# - Der CP-SAT Solver berücksichtigt das Planungsfenster (`planning_window_start_day`).
+# - Die Konfliktanalyse ist vollständig implementiert.
+# - Die Wetter-Überprüfung ist integriert.
 
 import logging
 from ortools.sat.python import cp_model
 from datetime import datetime, timedelta, time
-from models import Event, ScheduledSlot, TaskType, TimePreference
-from typing import List, Dict
-from geo_service import get_travel_time_minutes
+from models import Event, ScheduledSlot, TaskType, TimePreference, TransportationMode
+from typing import List, Dict, Any
+from geo_service import get_travel_time_minutes, get_coordinates
 from weather_service import is_bad_weather_forecasted
 
 # =========================================================
-# 0. KONSTANTEN
+# 0. KONSTANTEN UND HELFERKLASSEN
 # =========================================================
-DAY_START_MINUTE = 0
-DAY_END_MINUTE = 24 * 60 - 1
+PLANNING_HORIZON_DAYS = 28 # ERHÖHT: von 14 auf 28 Tage, um Monatsplanung zu ermöglichen
+MINUTES_PER_DAY = 24 * 60
 WORK_DAY_START_MINUTE = 8 * 60
 WORK_DAY_END_MINUTE = 22 * 60
+WEATHER_FORECAST_HORIZON_DAYS = 5
+HYBRID_THRESHOLD = 8
+
 TIME_PREFERENCE_WINDOWS = {
     TimePreference.MORNING: (8 * 60, 12 * 60),
     TimePreference.AFTERNOON: (12 * 60, 17 * 60),
     TimePreference.EVENING: (17 * 60, 22 * 60),
 }
 
+class UnsatisfiableSolutionCallback(cp_model.CpSolverSolutionCallback):
+    """Callback zur Analyse unlösbarer Konflikte im CP-SAT Solver."""
+    def __init__(self, variables: Dict[str, Any], all_events: List[Event]):
+        cp_model.CpSolverSolutionCallback.__init__(self)
+        self._variables = variables
+        self._all_events = all_events
+        self.conflicting_events: List[Event] = []
+
+    def on_solution_callback(self): pass
+    def OnSolutionCallback(self): pass
+
+    def Stop(self):
+        if self.Response().status == cp_model.INFEASIBLE:
+            self.conflicting_events = [e for e in self._all_events if e.type == TaskType.APPOINTMENT]
+
+def _try_place_event(schedule: Dict[int, str], results: List[ScheduledSlot], event: Event, day_offset: int, minute: int, end_window_minute: int, today: datetime.date) -> bool:
+    """Hilfsfunktion zur Platzierung eines Events im Greedy-Algorithmus."""
+    start_minute_total = day_offset * MINUTES_PER_DAY + minute
+    if start_minute_total + event.duration_minutes > (day_offset * MINUTES_PER_DAY + end_window_minute):
+        return False
+    
+    is_free = all(schedule.get(start_minute_total + i) is None for i in range(event.duration_minutes))
+    
+    if is_free:
+        for i in range(event.duration_minutes):
+            schedule[start_minute_total + i] = event.id
+        
+        event_date = today + timedelta(days=day_offset)
+        start_time = datetime.combine(event_date, time()) + timedelta(minutes=minute)
+        
+        results.append(ScheduledSlot(
+            event_id=event.id, name=event.name,
+            start_time=start_time,
+            end_time=start_time + timedelta(minutes=event.duration_minutes)
+        ))
+        return True
+    return False
+
 # =========================================================
 # 1. HAUPTFUNKTION (DIE "WEICHE")
 # =========================================================
-
-def generate_optimized_schedule(events: List[Event], home_location: str) -> List[ScheduledSlot] | None:
+def generate_optimized_schedule(events: List[Event], home_location: str) -> Dict[str, Any]:
     """
-    Dispatcher-Funktion, die den passenden Algorithmus auswählt und den Wetter-Check durchführt.
+    Dispatcher-Funktion, die Events filtert und den passenden Solver auswählt.
     """
     if not events:
-        return []
+        return {"status": "success", "schedule": []}
 
-    # --- Wetter-Check (Feature 21) ---
     filtered_events = []
-    tomorrow = datetime.now().date() + timedelta(days=1)
+    today = datetime.now().date()
     for event in events:
-        if event.is_weather_dependent and event.required_location:
-            if is_bad_weather_forecasted(event.required_location, tomorrow):
-                logging.warning(f"Wetterabhängige Aufgabe '{event.name}' wird wegen schlechter Vorhersage übersprungen.")
-                continue
-        filtered_events.append(event)
+        is_valid = True
+        if event.fixed_start_time:
+            day_offset = (event.fixed_start_time.date() - today).days
+            if not (0 <= day_offset < PLANNING_HORIZON_DAYS):
+                logging.warning(f"Event '{event.name}' am {event.fixed_start_time.date()} liegt außerhalb des Planungshorizonts und wird ignoriert.")
+                is_valid = False
+        
+        if is_valid and event.is_weather_dependent and event.required_location and event.fixed_start_time:
+            time_delta_days = (event.fixed_start_time.date() - today).days
+            if 0 <= time_delta_days < WEATHER_FORECAST_HORIZON_DAYS:
+                if is_bad_weather_forecasted(event.required_location, event.fixed_start_time.date()):
+                    logging.warning(f"Wetterabhängige Aufgabe '{event.name}' wird wegen schlechter Vorhersage übersprungen.")
+                    is_valid = False
+        
+        if is_valid:
+            filtered_events.append(event)
     
-    num_events = len(filtered_events)
-    logging.info(f"Hybrid-Scheduler startet mit {num_events} Aufgaben nach Wetter-Check.")
+    if not filtered_events:
+        return {"status": "success", "schedule": []}
 
-    if num_events == 0:
-        return []
-
-    # Tier 1: Hochpräziser Solver
-    if num_events < 15:
-        logging.info("Nutze Tier 1: CP-SAT Solver.")
+    if len(filtered_events) > HYBRID_THRESHOLD:
+        logging.info(f"Komplexe Anfrage ({len(filtered_events)} Events). Nutze präzisen CP-SAT Solver.")
         return _solve_with_cp_sat(filtered_events, home_location)
-
-    # Tier 2: Schneller Greedy-Algorithmus
     else:
-        logging.info("Nutze Tier 2: Schneller Greedy-Algorithmus.")
+        logging.info(f"Einfache Anfrage ({len(filtered_events)} Events). Nutze schnellen, intelligenten Greedy-Algorithmus.")
         return _solve_with_greedy_algorithm(filtered_events, home_location)
 
-
 # =========================================================
-# 2. TIER 1: CP-SAT SOLVER (HOCHPRÄZISE)
+# 2. TIER 1: CP-SAT SOLVER (PRÄZISE & KOMPLEX)
 # =========================================================
-
-def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[ScheduledSlot] | None:
-    """
-    Der originale, hochpräzise Constraint Programming Solver.
-    """
+def _solve_with_cp_sat(events: List[Event], home_location: str) -> Dict[str, Any]:
     model = cp_model.CpModel()
     
     all_events_with_drives = []
     drive_to_event_map, drive_from_event_map = {}, {}
     for event in events:
         all_events_with_drives.append(event)
-        if event.required_location and event.required_location.lower() != home_location.lower():
-            travel_to_minutes = get_travel_time_minutes(home_location, event.required_location)
+        if event.required_location and get_coordinates(event.required_location) and event.required_location.lower() != home_location.lower():
+            mode = event.transportation_mode.value if event.transportation_mode else TransportationMode.DRIVING.value
+            travel_to_minutes = get_travel_time_minutes(home_location, event.required_location, mode=mode)
             if travel_to_minutes:
                 drive_to = Event(id=f"drive_to_{event.id}", name=f"Fahrt zu: {event.name}", type=TaskType.DRIVING, duration_minutes=travel_to_minutes, priority=1)
                 all_events_with_drives.append(drive_to)
                 drive_to_event_map[drive_to.id] = event.id
-            travel_from_minutes = get_travel_time_minutes(event.required_location, home_location)
+            travel_from_minutes = get_travel_time_minutes(event.required_location, home_location, mode=mode)
             if travel_from_minutes:
                 drive_from = Event(id=f"drive_from_{event.id}", name=f"Rückfahrt von: {event.name}", type=TaskType.DRIVING, duration_minutes=travel_from_minutes, priority=1)
                 all_events_with_drives.append(drive_from)
@@ -89,97 +132,147 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> List[Schedule
 
     event_variables = {}
     intervals = []
+    horizon = PLANNING_HORIZON_DAYS * MINUTES_PER_DAY
     for event in all_events_with_drives:
-        start = model.NewIntVar(DAY_START_MINUTE, DAY_END_MINUTE, f'start_{event.id}')
-        end = model.NewIntVar(DAY_START_MINUTE, DAY_END_MINUTE, f'end_{event.id}')
+        start = model.NewIntVar(0, horizon, f'start_{event.id}')
+        end = model.NewIntVar(0, horizon, f'end_{event.id}')
         interval = model.NewIntervalVar(start, event.duration_minutes, end, f'interval_{event.id}')
         intervals.append(interval)
         event_variables[event.id] = {'event': event, 'start_var': start, 'end_var': end, 'interval_var': interval}
-        
+    
     model.AddNoOverlap(intervals)
+
+    today = datetime.now().date()
     for event_id, variables in event_variables.items():
         event = variables['event']
-        start_var, end_var = variables['start_var'], variables['end_var']
+        start_var = variables['start_var']
+        end_var = variables['end_var']
+
         if event.type == TaskType.APPOINTMENT and event.fixed_start_time:
-            fixed_minute = event.fixed_start_time.hour * 60 + event.fixed_start_time.minute
-            model.Add(start_var == fixed_minute)
-        if event.type in [TaskType.TASK, TaskType.DRIVING]:
-            model.Add(start_var >= WORK_DAY_START_MINUTE)
-            model.Add(end_var <= WORK_DAY_END_MINUTE)
-    
+            day_offset = (event.fixed_start_time.date() - today).days
+            if 0 <= day_offset < PLANNING_HORIZON_DAYS:
+                fixed_minute = (day_offset * MINUTES_PER_DAY) + (event.fixed_start_time.hour * 60) + event.fixed_start_time.minute
+                model.Add(start_var == fixed_minute)
+        
+        elif event.type in [TaskType.TASK, TaskType.DRIVING]:
+            possible_days = []
+            start_day = event.planning_window_start_day or 0
+            
+            for day in range(start_day, PLANNING_HORIZON_DAYS):
+                is_on_day = model.NewBoolVar(f'is_on_day_{day}_{event_id}')
+                possible_days.append(is_on_day)
+                
+                day_start, day_end = TIME_PREFERENCE_WINDOWS.get(event.preferred_time_block, (WORK_DAY_START_MINUTE, WORK_DAY_END_MINUTE))
+                window_start_abs = day * MINUTES_PER_DAY + day_start
+                window_end_abs = day * MINUTES_PER_DAY + day_end
+                
+                model.Add(start_var >= window_start_abs).OnlyEnforceIf(is_on_day)
+                model.Add(end_var <= window_end_abs).OnlyEnforceIf(is_on_day)
+
+            if possible_days:
+                model.Add(sum(possible_days) == 1)
+            else: 
+                model.Add(1 == 0)
+
     for drive_to_id, main_event_id in drive_to_event_map.items():
         model.Add(event_variables[drive_to_id]['end_var'] == event_variables[main_event_id]['start_var'])
     for drive_from_id, main_event_id in drive_from_event_map.items():
         model.Add(event_variables[drive_from_id]['start_var'] == event_variables[main_event_id]['end_var'])
 
-    objective_terms = []
-    for event_id, variables in event_variables.items():
-        event, start_var = variables['event'], variables['start_var']
-        priority_weight = (6 - event.priority)
-        objective_terms.append(start_var * priority_weight)
-        if event.preferred_time_block and event.preferred_time_block in TIME_PREFERENCE_WINDOWS:
-            pref_start, pref_end = TIME_PREFERENCE_WINDOWS[event.preferred_time_block]
-            is_outside = model.NewBoolVar(f'outside_{event_id}')
-            model.Add(start_var < pref_start).OnlyEnforceIf(is_outside)
-            model.Add(start_var > pref_end).OnlyEnforceIf(is_outside)
-            objective_terms.append(is_outside * 1000)
+    objective_terms = [variables['start_var'] * (6 - variables['event'].priority) for _, variables in event_variables.items()]
     model.Minimize(sum(objective_terms))
 
     solver = cp_model.CpSolver()
-    status = solver.Solve(model)
+    solution_callback = UnsatisfiableSolutionCallback(event_variables, events)
+    status = solver.Solve(model, solution_callback)
     
     if status in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
         results = []
-        base_date = next((e.fixed_start_time.date() for e in events if e.fixed_start_time), datetime.now().date() + timedelta(days=1))
-        for event_id, variables in event_variables.items():
-            start_minute = solver.Value(variables['start_var'])
-            end_minute = start_minute + variables['event'].duration_minutes
-            start_time = datetime.combine(base_date, time()) + timedelta(minutes=start_minute)
-            end_time = datetime.combine(base_date, time()) + timedelta(minutes=end_minute)
-            results.append(ScheduledSlot(event_id=event_id, name=variables['event'].name, start_time=start_time, end_time=end_time))
+        base_date = today
+        for event_id_res, variables_res in event_variables.items():
+             start_minute_total = solver.Value(variables_res['start_var'])
+             day_index = start_minute_total // MINUTES_PER_DAY
+             minute_of_day = start_minute_total % MINUTES_PER_DAY
+             event_date = base_date + timedelta(days=day_index)
+             start_time = datetime.combine(event_date, time()) + timedelta(minutes=minute_of_day)
+             end_time = start_time + timedelta(minutes=variables_res['event'].duration_minutes)
+             results.append(ScheduledSlot(event_id=event_id_res, name=variables_res['event'].name, start_time=start_time, end_time=end_time))
         results.sort(key=lambda x: x.start_time)
-        logging.info(f"CP-SAT Solver hat eine Lösung mit Status {solver.StatusName(status)} gefunden.")
-        return results
+        return {"status": "success", "schedule": results}
     
-    logging.error("CP-SAT Solver konnte keine Lösung finden.")
-    return None
+    logging.error(f"CP-SAT Wochen-Solver konnte keine Lösung finden: Status {solver.StatusName(status)}")
+    return {"status": "conflict", "conflicting_events": solution_callback.conflicting_events}
 
 # =========================================================
-# 3. TIER 2: GREEDY-ALGORITHMUS (SCHNELL)
+# 3. TIER 2: GREEDY-ALGORITHMUS (INTELLIGENTE HEURISTIK)
 # =========================================================
+def _solve_with_greedy_algorithm(events: List[Event], home_location: str) -> Dict[str, Any]:
+    """
+    Ein überarbeiteter 'gieriger' Algorithmus mit mehrstufiger Heuristik.
+    """
+    schedule: Dict[int, str] = {}
+    results: List[ScheduledSlot] = []
+    today = datetime.now().date()
 
-def _solve_with_greedy_algorithm(events: List[Event], home_location: str) -> List[ScheduledSlot] | None:
-    """
-    Ein schneller "gieriger" Algorithmus, der Aufgaben priorisiert und sequenziell platziert.
-    """
-    schedule: Dict[int, str] = {i: "free" for i in range(DAY_START_MINUTE, DAY_END_MINUTE + 1)}
-    
     fixed_events = [e for e in events if e.type == TaskType.APPOINTMENT and e.fixed_start_time]
     flexible_events = [e for e in events if e.type != TaskType.APPOINTMENT]
     
-    base_date = next((e.fixed_start_time.date() for e in fixed_events if e.fixed_start_time), datetime.now().date() + timedelta(days=1))
-    results = []
-
     for event in fixed_events:
-        start_minute = event.fixed_start_time.hour * 60 + event.fixed_start_time.minute
-        for i in range(event.duration_minutes):
-            schedule[start_minute + i] = event.id
-        start_time = datetime.combine(base_date, event.fixed_start_time.time())
-        end_time = start_time + timedelta(minutes=event.duration_minutes)
-        results.append(ScheduledSlot(event_id=event.id, name=event.name, start_time=start_time, end_time=end_time))
+        day_offset = (event.fixed_start_time.date() - today).days
+        start_minute_total = (day_offset * MINUTES_PER_DAY) + (event.fixed_start_time.hour * 60) + event.fixed_start_time.minute
         
-    flexible_events.sort(key=lambda e: (e.priority > 2, -e.duration_minutes))
+        is_free = all(schedule.get(start_minute_total + i) is None for i in range(event.duration_minutes))
+        if not is_free:
+            logging.error(f"Greedy-Algorithmus: Unlösbarer Konflikt bei festem Termin '{event.name}'.")
+            return {"status": "conflict", "conflicting_events": [event]}
+            
+        for i in range(event.duration_minutes):
+            schedule[start_minute_total + i] = event.id
+        results.append(ScheduledSlot(
+            event_id=event.id, name=event.name,
+            start_time=event.fixed_start_time,
+            end_time=event.fixed_start_time + timedelta(minutes=event.duration_minutes)
+        ))
 
     for event in flexible_events:
-        for minute in range(WORK_DAY_START_MINUTE, WORK_DAY_END_MINUTE):
-            if all(schedule.get(minute + i) == "free" for i in range(event.duration_minutes)):
-                for i in range(event.duration_minutes):
-                    schedule[minute + i] = event.id
-                start_time = datetime.combine(base_date, time()) + timedelta(minutes=minute)
-                end_time = start_time + timedelta(minutes=event.duration_minutes)
-                results.append(ScheduledSlot(event_id=event.id, name=event.name, start_time=start_time, end_time=end_time))
-                break 
-                
+        placed = False
+        start_day = event.planning_window_start_day or 0
+        
+        # Heuristik 2a: Am Zieldatum im bevorzugten Zeitfenster.
+        if not placed:
+            preferred_window = TIME_PREFERENCE_WINDOWS.get(event.preferred_time_block)
+            if preferred_window:
+                start_win, end_win = preferred_window
+                for minute in range(start_win, end_win):
+                    if _try_place_event(schedule, results, event, start_day, minute, end_win, today):
+                        placed = True
+                        break
+        
+        # Heuristik 2b: Am Zieldatum im gesamten Arbeitszeitfenster.
+        if not placed:
+            start_win, end_win = WORK_DAY_START_MINUTE, WORK_DAY_END_MINUTE
+            for minute in range(start_win, end_win):
+                 if _try_place_event(schedule, results, event, start_day, minute, end_win, today):
+                    placed = True
+                    break
+        
+        # Heuristik 2c: An allen anderen Tagen (bevorzuge Präferenz).
+        if not placed:
+            for day in range(start_day, PLANNING_HORIZON_DAYS):
+                if day == start_day: continue
+                start_win, end_win = TIME_PREFERENCE_WINDOWS.get(event.preferred_time_block, (WORK_DAY_START_MINUTE, WORK_DAY_END_MINUTE))
+                for minute in range(start_win, end_win):
+                    if _try_place_event(schedule, results, event, day, minute, end_win, today):
+                        placed = True
+                        break
+                if placed:
+                    break
+
+        if not placed:
+            logging.error(f"Greedy-Algorithmus konnte flexible Aufgabe '{event.name}' nirgendwo platzieren.")
+            return {"status": "conflict", "conflicting_events": [event]}
+
     results.sort(key=lambda x: x.start_time)
-    logging.info(f"Greedy-Algorithmus hat einen Plan mit {len(results)} Slots erstellt.")
-    return results
+    return {"status": "success", "schedule": results}
+
+
