@@ -1,8 +1,6 @@
-# MODELS (FEATURE 61 - INTERAKTIVE KONFLIKTLÖSUNG)
-# - Fügt Modelle für `EventChoice` und `EventChoiceGroup` hinzu, um Mehrdeutigkeiten
-#   bei der Termin-Erkennung (z.B. mehrere Übungsgruppen) strukturiert darzustellen.
-# - Fügt `planning_window_start_day` zum `Event`-Modell hinzu, um flexible Aufgaben
-#   korrekt in der Zukunft zu verorten (z.B. "nächste Woche").
+# MODELS (FEATURE 80 - PREDICTIVE ENGINE)
+# - Fügt Modelle für `ProactiveSuggestion` und `SuggestionResponse` hinzu,
+#   um proaktive Vorschläge an das Frontend zu senden.
 
 from pydantic import BaseModel, Field, EmailStr
 from datetime import datetime, date
@@ -120,30 +118,42 @@ class ResolveConflictRequest(BaseModel):
     chosen_suggestion: ResolutionSuggestion
 
 # =========================================================
-# 6. MODELLE FÜR MEHRDEUTIGKEITEN (FEATURE 61)
+# 6. MODELLE FÜR MEHRDEUTIGKEITEN
 # =========================================================
 
 class EventChoice(BaseModel):
-    """
-    Stellt eine einzelne auswählbare Option dar, z.B. "Übungsgruppe A, 10:00 Uhr".
-    """
     choice_id: str = Field(..., description="Eindeutige ID für diese Wahlmöglichkeit.")
     description: str = Field(..., description="Für den Nutzer lesbare Beschreibung der Option.")
     event_data: Event = Field(..., description="Die vollständigen Event-Daten für diese Option.")
 
 class EventChoiceGroup(BaseModel):
-    """
-    Gruppiert mehrere sich gegenseitig ausschließende EventChoices.
-    z.B. Alle Übungsgruppen für das Fach "Analysis".
-    """
     group_id: str = Field(..., description="Eindeutige ID für die Entscheidungsgruppe.")
     title: str = Field(..., description="Titel für die Auswahl, z.B. 'Wähle deine Analysis-Übungsgruppe'.")
     choices: List[EventChoice] = Field(..., description="Die Liste der verfügbaren Optionen.")
 
 class FileParseResponse(BaseModel):
-    """
-    Strukturierte Antwort nach dem Parsen einer Datei.
-    Kann entweder direkt planbare Events oder Auswahlmöglichkeiten enthalten.
-    """
     unambiguous_events: List[Event] = Field(..., description="Eindeutige Termine, die direkt geplant werden können.")
     choices_to_make: List[EventChoiceGroup] = Field(..., description="Gruppen von Entscheidungen, die der Nutzer treffen muss.")
+
+
+# =========================================================
+# 7. NEU (FEATURE 80): MODELLE FÜR PROAKTIVE VORSCHLÄGE
+# =========================================================
+
+class ProactiveSuggestion(BaseModel):
+    """
+    Stellt einen einzelnen, intelligenten Vorschlag dar, den die App dem Nutzer
+    proaktiv machen kann. Enthält alle Daten, um den Vorschlag mit einem Klick
+    umzusetzen.
+    """
+    suggestion_id: str = Field(..., description="Eindeutige ID für diesen Vorschlag.")
+    title: str = Field(..., description="Kurzer Titel für den Vorschlag, z.B. 'Wiederkehrendes Training?'")
+    description: str = Field(..., description="Eine für den Nutzer lesbare Erklärung, warum dieser Vorschlag gemacht wird.")
+    event_to_schedule: Event = Field(..., description="Das vollständige Event-Objekt, das geplant werden würde, wenn der Nutzer zustimmt.")
+
+class SuggestionResponse(BaseModel):
+    """
+    Die API-Antwort für den /suggestions Endpunkt.
+    """
+    suggestions: List[ProactiveSuggestion]
+

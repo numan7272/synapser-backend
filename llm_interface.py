@@ -1,17 +1,13 @@
-# LLM INTERFACE (FINAL - KONSOLIDIERT)
-# - Verwendet jetzt den universellen GOOGLE_API_KEY.
-# - Enthält die robuste Logik zur Erkennung von wiederkehrenden und einzelnen festen Terminen.
-# - Enthält die Logik zur Erkennung von relativen Zeitangaben ("morgen").
-# - Enthält die personalisierte Konfliktlösungs-Funktion.
+# LLM INTERFACE (FEATURE - NUMERISCHE ZEIT-INTELLIGENZ)
+# - KI-Prompt wurde erweitert, um eine variable Anzahl von Wochen zu erkennen (`weeks_ahead`).
+# - Die Python-Logik (`_resolve_dates_from_intent`) berechnet das Zieldatum jetzt
+#   mathematisch exakt basierend auf dem `weeks_ahead`-Wert.
 
 import google.generativeai as genai
 import os
 from dotenv import load_dotenv
 import json
-from models import (
-    Event, ScheduledSlot, UserProfile, TransportationMode,
-    TaskType, ResolutionSuggestion, ConflictInfo
-)
+from models import Event, ScheduledSlot, UserProfile, TransportationMode, TaskType, ResolutionSuggestion, ConflictInfo
 from typing import List, Dict, Any
 import uuid
 import logging
@@ -21,7 +17,7 @@ from datetime import datetime, timedelta, time
 import io
 from PIL import Image
 
-# API-Schlüssel laden (ANGEPASST)
+# API-Schlüssel laden
 load_dotenv()
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 if not GOOGLE_API_KEY:
@@ -29,72 +25,70 @@ if not GOOGLE_API_KEY:
 genai.configure(api_key=GOOGLE_API_KEY)
 
 
-def _resolve_dates_from_intent(intent: Dict[str, Any], date_context: str) -> List[datetime]:
+def _resolve_dates_from_intent(intent: Dict[str, Any], is_single_event: bool) -> List[datetime]:
     """
-    Berechnet die exakten Datumsangaben für wiederkehrende oder explizit datierte Aufgaben,
-    unter Berücksichtigung eines relativen Kontextes wie "morgen".
+    Berechnet Datumsangaben und berücksichtigt jetzt eine variable Anzahl an Wochen in der Zukunft.
     """
     dates = []
     today = datetime.now()
-    base_date = today
-    if date_context == "morgen":
-        base_date = today + timedelta(days=1)
-    elif date_context == "übermorgen":
-        base_date = today + timedelta(days=2)
-
     time_str = intent.get("time")
     event_time = time.fromisoformat(time_str) if time_str else time(10, 0)
     weekdays = intent.get("weekdays")
-    time_period = intent.get("time_period")
+    
+    # NEU: Lese den 'weeks_ahead' Wert, mit Fallbacks
+    weeks_ahead = intent.get("weeks_ahead")
+    if weeks_ahead is None:
+        weeks_ahead = 1 if intent.get("time_period") == "next_week" else 0
 
-    if time_period == "next_week" and weekdays:
-        start_of_next_week = today + timedelta(days=-today.weekday(), weeks=1)
-        weekday_map = {"montag": 0, "dienstag": 1, "mittwoch": 2, "donnerstag": 3, "freitag": 4, "samstag": 5, "sonntag": 6}
+    weekday_map = {"montag": 0, "dienstag": 1, "mittwoch": 2, "donnerstag": 3, "freitag": 4, "samstag": 5, "sonntag": 6}
+
+    if weekdays:
+        # Finde den Start der Zielwoche (z.B. der Montag in 3 Wochen)
+        start_of_target_week = today + timedelta(days=-today.weekday(), weeks=weeks_ahead)
+        
         for day_name in weekdays:
             target_weekday = weekday_map.get(day_name.lower())
             if target_weekday is not None:
-                event_date = start_of_next_week + timedelta(days=target_weekday)
+                event_date = start_of_target_week + timedelta(days=target_weekday)
                 dates.append(datetime.combine(event_date.date(), event_time))
-    
-    elif not dates and intent.get("date"):
+
+    elif intent.get("date"):
          try:
             event_date = datetime.fromisoformat(intent["date"])
             dates.append(datetime.combine(event_date.date(), event_time))
          except (ValueError, TypeError):
             pass
 
-    # Fallback für relative Daten ohne Wiederholung (z.B. "morgen 11 Uhr")
-    if not dates and date_context in ["heute", "morgen", "übermorgen"]:
-        dates.append(datetime.combine(base_date.date(), event_time))
-
     return dates
+
 
 async def parse_task_with_gemini(user_text: str, profile: UserProfile | None = None) -> Dict[str, Any]:
     """
-    Analysiert den Intent des Nutzers und erstellt Event-Objekte.
+    Analysiert den Intent des Nutzers mit semantischem und numerischem Zeitverständnis.
     """
     model = genai.GenerativeModel('gemini-2.5-flash')
+
     system_prompt = f"""
     Du bist ein API-Assistent, der Text in ein JSON-Objekt umwandelt.
 
-    **REGELN (EXAKT EINHALTEN):**
-    1. Wenn ein Wochentag UND eine Uhrzeit genannt werden -> `is_recurring: true`.
-    2. Wenn ein explizites Datum (z.B. "6. Oktober") ODER ein relatives Datum ("morgen", "heute") UND eine Uhrzeit genannt werden -> `is_single_fixed_event: true`.
-    3. Sonst -> `is_recurring: false` und `is_single_fixed_event: false`.
-
-    **STRUKTUR:**
+    **STRUKTUR (EXAKT EINHALTEN):**
     - `name` (string): Name der Aktivität.
     - `duration_minutes` (integer): Dauer in Minuten.
-    - `is_recurring` (boolean): Siehe Regel 1.
-    - `is_single_fixed_event` (boolean): Siehe Regel 2.
-    - `time` (string | null): Uhrzeit als 'HH:MM'.
-    - `date` (string | null): Explizites Datum als 'YYYY-MM-DD'.
-    - `date_context` (string | null): 'heute', 'morgen', 'übermorgen'.
+    - `is_recurring` (boolean): `true` bei 'jeden', 'wöchentlich'. Sonst `false`.
+    - `is_flexible` (boolean): `true` bei "Finde Zeit...". `false` bei spezifischem Zeitpunkt.
+    - `weeks_ahead` (integer | null): Die Anzahl der Wochen in der Zukunft (z.B. "in 3 Wochen" -> 3). Bei "nächste Woche" -> 1. Sonst `null`.
+    - `preferred_time_block` (string | null): 'morning', 'afternoon', 'evening'.
+    - `time` (string | null): Genaue Uhrzeit als 'HH:MM:SS'.
     - `weekdays` (list[string] | null): Liste der Wochentage.
-    - `time_period` (string | null): 'next_week' etc.
-    - `required_location` (string | null): Ein Ort, falls genannt.
-    - `transportation_mode` (string | null): 'driving', 'walking', 'bicycling', 'transit', falls genannt.
-    - `is_weather_dependent` (boolean): `true` bei Outdoor-Aktivitäten.
+    - `date` (string | null): Ein explizites Datum als 'YYYY-MM-DD'.
+
+    **BEISPIELE:**
+    1. Anfrage: "Plane für den Montag in drei Wochen ein Meeting."
+       Antwort: {{ "name": "Meeting", "is_recurring": false, "is_flexible": false, "weeks_ahead": 3, "weekdays": ["Montag"] }}
+    2. Anfrage: "Nächsten Montag eine Lernsession."
+       Antwort: {{ "name": "Lernsession", "is_recurring": false, "is_flexible": false, "weeks_ahead": 1, "weekdays": ["Montag"] }}
+    3. Anfrage: "FINDE NÄCHSTE WOCHE Zeit für eine Lernsession."
+       Antwort: {{ "name": "Lernsession", "is_recurring": false, "is_flexible": true, "weeks_ahead": 1 }}
     """
     raw_json_text = ""
     try:
@@ -103,51 +97,47 @@ async def parse_task_with_gemini(user_text: str, profile: UserProfile | None = N
         raw_json_text = response.text
         intent = json.loads(raw_json_text)
         events = []
-        
-        is_recurring = intent.get("is_recurring", False)
-        is_single_fixed = intent.get("is_single_fixed_event", False)
 
-        if is_recurring or is_single_fixed:
-            resolved_dates = _resolve_dates_from_intent(intent, intent.get("date_context"))
+        is_recurring = intent.get("is_recurring", False)
+        is_flexible = intent.get("is_flexible", True)
+
+        if not is_flexible:
+            resolved_dates = _resolve_dates_from_intent(intent, is_single_event=not is_recurring)
             if not resolved_dates:
                  return {"success": False, "events": [], "error": "Für einen festen Termin konnten keine validen Daten berechnet werden."}
             for date in resolved_dates:
                 events.append(Event(
-                    id=f"llm-event-{uuid.uuid4()}",
-                    name=intent.get("name") or "Unbenannter Termin",
+                    id=f"llm-event-{uuid.uuid4()}", name=intent.get("name") or "Unbenannte Aufgabe",
                     type=TaskType.APPOINTMENT,
                     duration_minutes=intent.get("duration_minutes") or 60,
                     fixed_start_time=date,
-                    required_location=intent.get("required_location"),
-                    transportation_mode=intent.get("transportation_mode"),
-                    is_weather_dependent=intent.get("is_weather_dependent", False)
+                    priority=intent.get("priority") or 3
                 ))
         else:
             planning_start_offset = 0
             today = datetime.now()
-            if intent.get("time_period") == "next_week":
-                start_of_next_week = today + timedelta(days=-today.weekday(), weeks=1)
-                planning_start_offset = (start_of_next_week.date() - today.date()).days
-            
+            weeks_ahead = intent.get("weeks_ahead", 0)
+            if weeks_ahead > 0:
+                start_of_target_week = today + timedelta(days=-today.weekday(), weeks=weeks_ahead)
+                planning_start_offset = (start_of_target_week.date() - today.date()).days
+
             events.append(Event(
-                id=f"llm-event-{uuid.uuid4()}",
-                name=intent.get("name") or "Unbenannte Aufgabe",
+                id=f"llm-event-{uuid.uuid4()}", name=intent.get("name") or "Unbenannte Aufgabe",
                 type=TaskType.TASK,
                 duration_minutes=intent.get("duration_minutes") or 60,
-                planning_window_start_day=planning_start_offset,
-                required_location=intent.get("required_location"),
-                transportation_mode=intent.get("transportation_mode"),
-                is_weather_dependent=intent.get("is_weather_dependent", False)
+                priority=intent.get("priority") or 3,
+                preferred_time_block=intent.get("preferred_time_block"),
+                planning_window_start_day=planning_start_offset
             ))
         
         return {"success": True, "events": events, "error": None}
 
     except Exception as e:
-        logging.error(f"Fehler bei der Gemini Analyse: {e}\nRohe Antwort: {raw_json_text}")
+        logging.error(f"Fehler bei der Gemini Analyse oder Datums-Auflösung: {e}\nRohe Antwort: {raw_json_text}")
         return {"success": False, "events": [], "error": str(e)}
 
 async def parse_schedule_from_file(file_contents: bytes) -> List[Event]:
-    # Placeholder for file parsing logic
+    # Placeholder
     return []
 
 async def generate_schedule_explanation(schedule: List[ScheduledSlot], user_request: str = "", profile: UserProfile | None = None) -> str:
@@ -189,25 +179,6 @@ async def generate_conflict_resolution_suggestions(conflicting_events: List[Even
     **Deine Aufgabe:**
     Generiere eine JSON-Liste mit 2-3 kreativen und sinnvollen Lösungsvorschlägen.
     Deine Antwort MUSS eine valide JSON-Liste sein, die dem `ResolutionSuggestion`-Modell entspricht.
-
-    **Struktur für jedes Objekt:**
-    - `suggestion_text` (string): Eine für den Nutzer lesbare Beschreibung (z.B. "Verschiebe 'Team-Meeting' auf 15:00 Uhr.").
-    - `action` (string): Der Aktionstyp. Aktuell wird nur 'reschedule_event' unterstützt.
-    - `payload` (dict):
-        - `event_id` (string): Die ID des Events, das verschoben werden soll.
-        - `new_start_time` (string): Die neue Startzeit im Format 'YYYY-MM-DDTHH:MM:SS'.
-
-    **Beispiel-Antwort:**
-    [
-      {{
-        "suggestion_text": "Verschiebe den 'Wichtigen Team-Call' auf 15:30 Uhr, um Platz zu schaffen.",
-        "action": "reschedule_event",
-        "payload": {{
-          "event_id": "fix-1",
-          "new_start_time": "2025-10-06T15:30:00"
-        }}
-      }}
-    ]
     """
     try:
         response = await model.generate_content_async(system_prompt, generation_config={"response_mime_type": "application/json"})
@@ -216,7 +187,6 @@ async def generate_conflict_resolution_suggestions(conflicting_events: List[Even
         return validated_suggestions
     except Exception as e:
         logging.error(f"Fehler bei der Generierung von Lösungsvorschlägen: {e}")
-        # Fallback-Vorschlag
         return [
             ResolutionSuggestion(
                 suggestion_text="Versuche, die Aufgabe manuell zu einer anderen Zeit hinzuzufügen.",

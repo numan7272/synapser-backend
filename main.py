@@ -1,6 +1,7 @@
-# MAIN API (FINAL - CLOUD READY)
-# - Enthält alle Features (Auth, Konfliktlösung, Wetter-Intelligenz).
-# - Liest den PORT dynamisch aus der Umgebungsvariable, um in Cloud-Umgebungen zu laufen.
+# MAIN API (FEATURE 80 - DATABASE BUGFIX)
+# - BUGFIX: Verwendet `model_dump()` ohne `mode='json'`, um sicherzustellen, dass
+#   datetime-Objekte als native Firestore Timestamps und nicht als Strings
+#   gespeichert werden. Dies ist entscheidend für korrekte Datumsabfragen.
 
 import logging
 import os
@@ -10,15 +11,19 @@ from fastapi.security import OAuth2PasswordRequestForm
 from typing import List
 from datetime import datetime
 
+# Importiere alle Modelle
 from models import (
     SchedulingRequest, SchedulingResponse, UserCreate, UserProfile, Token, OnboardingRequest, UserInDB,
-    SchedulingConflictResponse, ConflictInfo, ResolutionSuggestion, ResolveConflictRequest, TaskType
+    SchedulingConflictResponse, ConflictInfo, ResolutionSuggestion, ResolveConflictRequest, TaskType,
+    SuggestionResponse
 )
+# Importiere alle Services
 from scheduler import generate_optimized_schedule
 from llm_interface import (
     parse_task_with_gemini, generate_schedule_explanation, generate_conflict_resolution_suggestions
 )
 import firebase_service
+from suggestion_service import generate_proactive_suggestions
 from auth_service import (
     get_password_hash, create_access_token, get_current_user, verify_password
 )
@@ -89,24 +94,22 @@ async def submit_onboarding(request: OnboardingRequest, current_user: UserProfil
 async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = Depends(get_current_user)):
     """Fügt eine Aufgabe mittels KI hinzu. Erfordert Authentifizierung."""
     
-    # --- SICHERHEITS-CHECK: HOME LOCATION ---
-    parsing_result_precheck = await parse_task_with_gemini(request.new_task_text, profile=current_user)
-    if not parsing_result_precheck["success"]:
-        raise HTTPException(status_code=400, detail=f"Fehler in der KI-Schnittstelle: {parsing_result_precheck['error']}")
+    has_location_task = any(e.required_location for e in request.current_events)
+    if "ort" in request.new_task_text.lower() or "nach" in request.new_task_text.lower():
+         has_location_task = True
+    if has_location_task and (not current_user.home_location or current_user.home_location == "Nicht festgelegt"):
+        raise HTTPException(status_code=400, detail="Bitte lege zuerst deinen Heimatstandort im Profil fest, um standortbasierte Aufgaben zu planen.")
+
+    parsing_result = await parse_task_with_gemini(request.new_task_text, profile=current_user)
+    if not parsing_result["success"]:
+        raise HTTPException(status_code=400, detail=f"Fehler in der KI-Schnittstelle: {parsing_result['error']}")
     
-    for event in parsing_result_precheck["events"]:
-        if event.required_location and current_user.home_location == "Nicht festgelegt":
-            raise HTTPException(
-                status_code=400,
-                detail="Bitte lege zuerst deinen Heimatstandort im Onboarding fest, bevor du Aufgaben mit Orten planst."
-            )
-            
-    newly_parsed_events = parsing_result_precheck["events"]
+    newly_parsed_events = parsing_result["events"]
     all_events = request.current_events + newly_parsed_events
     
     schedule_result = generate_optimized_schedule(all_events, current_user.home_location)
 
-    if schedule_result["status"] == "conflict":
+    if schedule_result and schedule_result.get("status") == "conflict":
         conflicting_events = schedule_result["conflicting_events"]
         suggestions = await generate_conflict_resolution_suggestions(
             conflicting_events=conflicting_events,
@@ -124,9 +127,10 @@ async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = De
         )
         raise HTTPException(status_code=409, detail=conflict_response.model_dump(mode='json'))
 
-    if schedule_result["status"] == "success":
+    if schedule_result and schedule_result.get("status") == "success":
         optimized_slots = schedule_result["schedule"]
-        slots_data = [slot.model_dump(mode='json') for slot in optimized_slots]
+        # BUGFIX: `mode='json'` entfernt, um datetime-Objekte zu erhalten.
+        slots_data = [slot.model_dump() for slot in optimized_slots]
         firebase_service.add_to_history(current_user.user_id, slots_data)
         explanation = await generate_schedule_explanation(optimized_slots, request.new_task_text, profile=current_user)
         return SchedulingResponse(schedule=optimized_slots, explanation=explanation)
@@ -136,8 +140,7 @@ async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = De
 @protected_router.post("/schedule/resolve-conflict", response_model=SchedulingResponse)
 async def resolve_conflict(request: ResolveConflictRequest, current_user: UserProfile = Depends(get_current_user)):
     """
-    Nimmt die Entscheidung des Nutzers entgegen, wendet sie auf die Aufgabenliste an
-    und startet den Planungs-Algorithmus erneut.
+    Nimmt die Entscheidung des Nutzers entgegen und startet den Planungs-Algorithmus erneut.
     """
     original_req = request.original_request
     suggestion = request.chosen_suggestion
@@ -170,12 +173,25 @@ async def resolve_conflict(request: ResolveConflictRequest, current_user: UserPr
     schedule_result = generate_optimized_schedule(all_events, current_user.home_location)
     if schedule_result["status"] == "success":
         optimized_slots = schedule_result["schedule"]
-        slots_data = [slot.model_dump(mode='json') for slot in optimized_slots]
+        # BUGFIX: `mode='json'` entfernt, um datetime-Objekte zu erhalten.
+        slots_data = [slot.model_dump() for slot in optimized_slots]
         firebase_service.add_to_history(current_user.user_id, slots_data)
         explanation = await generate_schedule_explanation(optimized_slots, f"Konflikt gelöst: {original_req.new_task_text}", profile=current_user)
         return SchedulingResponse(schedule=optimized_slots, explanation=explanation)
     else:
         raise HTTPException(status_code=409, detail="Die gewählte Lösung hat ebenfalls zu einem Konflikt geführt.")
+
+@protected_router.get("/suggestions", response_model=SuggestionResponse)
+async def get_suggestions(current_user: UserProfile = Depends(get_current_user)):
+    """
+    Analysiert die Planungshistorie des Nutzers und gibt proaktive Vorschläge zurück.
+    """
+    logger.info(f"Anfrage für /suggestions von Nutzer '{current_user.user_id}' erhalten.")
+    history_data = firebase_service.get_user_history(current_user.user_id)
+    if not history_data:
+        return SuggestionResponse(suggestions=[])
+    suggestions = generate_proactive_suggestions(profile=current_user, history_data=history_data)
+    return SuggestionResponse(suggestions=suggestions)
 
 @protected_router.get("/me", response_model=UserProfile)
 async def read_users_me(current_user: UserProfile = Depends(get_current_user)):
@@ -188,9 +204,8 @@ async def read_users_me(current_user: UserProfile = Depends(get_current_user)):
 app.include_router(auth_router)
 app.include_router(protected_router)
 
-# =========================================================
-# CLOUD RUN START-LOGIK
-# =========================================================
+# --- FÜR CLOUD-READY DEPLOYMENT ---
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=True)
+

@@ -1,78 +1,123 @@
-# FIREBASE SERVICE (FEATURE 50)
-# Dies ist die unterste Schicht, die direkt mit Firebase Firestore kommuniziert.
+# FIREBASE SERVICE (V1 - FEATURE 80)
+# - Dient als zentrale, serverseitige Schnittstelle zu Firebase Firestore.
+# - Nutzt das Firebase Admin SDK für sichere Authentifizierung.
+# - Enthält Logik, um zwischen lokaler Entwicklung und Cloud-Deployment zu unterscheiden.
+# - Bietet Funktionen zum Speichern und Abrufen von Nutzerdaten und Planungshistorien.
+# - BUGFIX: Fehlender `datetime` import wurde hinzugefügt.
+# - UPDATE: Veralteter `where`-Aufruf wurde auf die empfohlene Keyword-Syntax umgestellt.
+
+import os
+import logging
+from datetime import datetime, timedelta, timezone
 
 import firebase_admin
 from firebase_admin import credentials, firestore
-from typing import Dict, Any, List
-import logging
+from dotenv import load_dotenv
 
-# --- Initialisierung ---
-# Dieser Code wird nur einmal beim Start der App ausgeführt.
+# Lade Umgebungsvariablen (insbesondere für lokale Entwicklung)
+load_dotenv()
+
+# =========================================================
+# 1. FIREBASE INITIALISIERUNG (INTELLIGENT)
+# =========================================================
+
+# Lese die neue Umgebungsvariable, um den Modus zu bestimmen
+ENV_MODE = os.getenv("ENV_MODE", "prod") # Standard ist 'prod', wenn nicht gesetzt
+
 try:
-    # Stellt sicher, dass die App nicht mehrfach initialisiert wird, was beim
-    # automatischen Neuladen des Servers passieren kann.
-    if not firebase_admin._apps:
-        cred = credentials.Certificate("firebase-credentials.json")
-        firebase_admin.initialize_app(cred)
-    
+    if not firebase_admin._apps: # Verhindert Re-Initialisierung
+        if ENV_MODE == "local":
+            logging.warning("Firebase Admin SDK wird im LOKALEN Modus initialisiert.")
+            cred = credentials.Certificate("synapser-firebase-adminsdk.json")
+            firebase_admin.initialize_app(cred)
+        else:
+            logging.warning("Firebase Admin SDK wird im PRODUKTIONS-Modus initialisiert.")
+            firebase_admin.initialize_app()
+
     db = firestore.client()
-    logging.info("Firebase-Verbindung erfolgreich hergestellt.")
-except FileNotFoundError:
-    logging.fatal("FATAL: `firebase-credentials.json` nicht gefunden. Die Datenbankverbindung ist inaktiv.")
-    db = None
+    logging.info("Firebase Admin SDK erfolgreich initialisiert.")
+
 except Exception as e:
-    logging.fatal(f"FATAL: Firebase-Initialisierung fehlgeschlagen: {e}")
+    logging.error(f"FEHLER bei der Initialisierung des Firebase Admin SDK: {e}")
     db = None
 
-def save_document(collection: str, doc_id: str, data: Dict[str, Any]):
-    """Speichert ein Dokument in einer bestimmten Collection."""
+# =========================================================
+# 2. DATENBANK-FUNKTIONEN
+# =========================================================
+
+def get_document(collection: str, document_id: str) -> dict | None:
+    """Holt ein einzelnes Dokument aus einer Firestore-Collection."""
     if not db:
-        logging.error("Firestore ist nicht initialisiert. Speichern fehlgeschlagen.")
+        logging.error("Firestore-Client nicht initialisiert. get_document fehlgeschlagen.")
+        return None
+    try:
+        doc_ref = db.collection(collection).document(document_id)
+        doc = doc_ref.get()
+        return doc.to_dict() if doc.exists else None
+    except Exception as e:
+        logging.error(f"Fehler beim Abrufen des Dokuments '{document_id}' aus '{collection}': {e}")
+        return None
+
+def save_document(collection: str, document_id: str, data: dict):
+    """Speichert oder überschreibt ein Dokument in einer Firestore-Collection."""
+    if not db:
+        logging.error("Firestore-Client nicht initialisiert. save_document fehlgeschlagen.")
         return
     try:
-        db.collection(collection).document(doc_id).set(data)
-        logging.info(f"Dokument '{doc_id}' in Collection '{collection}' erfolgreich gespeichert.")
+        db.collection(collection).document(document_id).set(data)
     except Exception as e:
-        logging.error(f"Fehler beim Speichern von Dokument '{doc_id}': {e}")
+        logging.error(f"Fehler beim Speichern des Dokuments '{document_id}' in '{collection}': {e}")
 
-def get_document(collection: str, doc_id: str) -> Dict[str, Any] | None:
-    """Holt ein Dokument aus einer bestimmten Collection."""
-    if not db:
-        logging.error("Firestore ist nicht initialisiert. Abrufen fehlgeschlagen.")
-        return None
-    try:
-        doc = db.collection(collection).document(doc_id).get()
-        if doc.exists:
-            return doc.to_dict()
-        else:
-            logging.warning(f"Dokument '{doc_id}' in Collection '{collection}' nicht gefunden.")
-            return None
-    except Exception as e:
-        logging.error(f"Fehler beim Abrufen von Dokument '{doc_id}': {e}")
-        return None
 
-def add_to_history(user_id: str, history_items: List[Dict[str, Any]]):
-    """Fügt Einträge zur 'history'-Subcollection eines Nutzers hinzu."""
+def add_to_history(user_id: str, schedule_slots: list):
+    """Fügt einen abgeschlossenen Plan zur Historie eines Nutzers hinzu."""
     if not db:
-        logging.error("Firestore ist nicht initialisiert. Hinzufügen zur Historie fehlgeschlagen.")
+        logging.error("Firestore-Client nicht initialisiert. add_to_history fehlgeschlagen.")
         return
     try:
         history_ref = db.collection("users").document(user_id).collection("history")
-        for item in history_items:
-            history_ref.add(item)
-        logging.info(f"{len(history_items)} Einträge zur Historie von Nutzer '{user_id}' hinzugefügt.")
+        for slot in schedule_slots:
+            slot_with_timestamp = slot.copy()
+            slot_with_timestamp['saved_at'] = datetime.now(timezone.utc)
+            history_ref.add(slot_with_timestamp)
+        logging.info(f"{len(schedule_slots)} Einträge zur Historie von Nutzer '{user_id}' hinzugefügt.")
     except Exception as e:
         logging.error(f"Fehler beim Hinzufügen zur Historie für Nutzer '{user_id}': {e}")
 
-def get_history(user_id: str) -> List[Dict[str, Any]]:
-    """Holt die Planungshistorie eines Nutzers."""
+
+def get_user_history(user_id: str, days: int = 90) -> list:
+    """
+    Holt die Planungshistorie eines Nutzers für den angegebenen Zeitraum.
+    Konvertiert Firestore Timestamps zurück in Python datetime-Objekte.
+    """
     if not db:
-        logging.error("Firestore ist nicht initialisiert. Abrufen der Historie fehlgeschlagen.")
+        logging.error("Firestore-Client nicht initialisiert. get_user_history fehlgeschlagen.")
         return []
+
     try:
-        history_ref = db.collection("users").document(user_id).collection("history")
-        docs = history_ref.order_by("start_time", direction=firestore.Query.DESCENDING).limit(100).stream()
-        return [doc.to_dict() for doc in docs]
+        cutoff_date = datetime.now(timezone.utc) - timedelta(days=days)
+        history_ref = (
+            db.collection("users")
+            .document(user_id)
+            .collection("history")
+            # KORREKTUR: Umstellung auf die moderne Keyword-Syntax
+            .where(field_path="start_time", op_string=">=", value=cutoff_date)
+            .order_by("start_time")
+            .stream() # .get() ist hier besser geeignet für eine einmalige Abfrage
+        )
+
+        history_list = []
+        for doc in history_ref:
+            data = doc.to_dict()
+            # Manuelle Konvertierung der Timestamp-Felder
+            if 'start_time' in data and not isinstance(data['start_time'], datetime):
+                data['start_time'] = data['start_time'].replace(tzinfo=timezone.utc)
+            if 'end_time' in data and not isinstance(data['end_time'], datetime):
+                data['end_time'] = data['end_time'].replace(tzinfo=timezone.utc)
+            history_list.append(data)
+            
+        logging.info(f"{len(history_list)} Einträge aus der Historie für Nutzer '{user_id}' geladen.")
+        return history_list
     except Exception as e:
         logging.error(f"Fehler beim Abrufen der Historie für Nutzer '{user_id}': {e}")
         return []
