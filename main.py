@@ -1,18 +1,20 @@
-# MAIN API (FEATURE 80 - DATABASE BUGFIX)
-# - BUGFIX: Verwendet `model_dump()` ohne `mode='json'`, um sicherzustellen, dass
-#   datetime-Objekte als native Firestore Timestamps und nicht als Strings
-#   gespeichert werden. Dies ist entscheidend für korrekte Datumsabfragen.
+# MAIN API (INTEGRIERT - FEATURE 42 + MAIN)
+# - Fügt den neuen, authentifizierten Endpunkt `/schedule/import-file` hinzu.
+# - Nutzt das robuste Konfliktmanagement des Main-Branches auch für importierte Termine.
+# - Integriert die Logik nahtlos in die bestehende `protected_router`-Struktur.
 
 import logging
 import os
 import uvicorn
-from fastapi import FastAPI, HTTPException, Depends, APIRouter
+import json # NEU
+from fastapi import FastAPI, HTTPException, Depends, APIRouter, File, UploadFile, Form # NEU
 from fastapi.security import OAuth2PasswordRequestForm
 from typing import List
 from datetime import datetime
 
 # Importiere alle Modelle
 from models import (
+    Event, # NEU
     SchedulingRequest, SchedulingResponse, UserCreate, UserProfile, Token, OnboardingRequest, UserInDB,
     SchedulingConflictResponse, ConflictInfo, ResolutionSuggestion, ResolveConflictRequest, TaskType,
     SuggestionResponse
@@ -20,7 +22,8 @@ from models import (
 # Importiere alle Services
 from scheduler import generate_optimized_schedule
 from llm_interface import (
-    parse_task_with_gemini, generate_schedule_explanation, generate_conflict_resolution_suggestions
+    parse_task_with_gemini, generate_schedule_explanation, generate_conflict_resolution_suggestions,
+    parse_schedule_from_file # NEU
 )
 import firebase_service
 from suggestion_service import generate_proactive_suggestions
@@ -90,6 +93,65 @@ async def submit_onboarding(request: OnboardingRequest, current_user: UserProfil
         del user_data["hashed_password"]
     return UserProfile(**user_data)
 
+# NEUER ENDPUNKT AUS FEATURE-BRANCH, ADAPTIERT FÜR AUTHENTIFIZIERUNG
+@protected_router.post("/schedule/import-file", response_model=SchedulingResponse)
+async def import_schedule_file(
+    current_events_str: str = Form("[]", description="Ein JSON-String von bereits im Frontend vorhandenen Events."),
+    file: UploadFile = File(...), 
+    current_user: UserProfile = Depends(get_current_user)
+):
+    """
+    Analysiert eine hochgeladene Stundenplan-Datei (z.B. Bild), extrahiert die Termine
+    und plant sie in der kommenden Woche, wobei bereits existierende Termine
+    berücksichtigt werden.
+    """
+    logger.info(f"Stundenplan-Upload für Nutzer {current_user.user_id} erhalten: {file.filename}")
+    
+    contents = await file.read()
+    extracted_events = await parse_schedule_from_file(contents)
+    if not extracted_events:
+        logger.error(f"KI konnte keine Termine aus der Datei für Nutzer {current_user.user_id} extrahieren.")
+        raise HTTPException(status_code=400, detail="Die KI konnte keine Termine aus der Datei erkennen.")
+
+    try:
+        current_events_data = json.loads(current_events_str)
+        current_events = [Event(**event_data) for event_data in current_events_data]
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="Ungültiges JSON-Format für 'current_events_str'.")
+
+    all_events = current_events + extracted_events
+    schedule_result = generate_optimized_schedule(all_events, current_user.home_location)
+
+    if schedule_result and schedule_result.get("status") == "conflict":
+        conflicting_events = schedule_result["conflicting_events"]
+        # Erstelle eine allgemeine Anfrage für die Konfliktlösung
+        import_request_text = f"Import von {len(extracted_events)} Terminen aus {file.filename}"
+        suggestions = await generate_conflict_resolution_suggestions(
+            conflicting_events=conflicting_events,
+            newly_requested_task=import_request_text,
+            profile=current_user
+        )
+        conflict_info = [
+            ConflictInfo(event_id=event.id, name=event.name, conflicting_time=event.fixed_start_time) 
+            for event in conflicting_events if event.fixed_start_time
+        ]
+        conflict_response = SchedulingConflictResponse(
+            message="Planungskonflikt: Die importierten Termine konnten nicht alle platziert werden.",
+            conflicting_events=conflict_info,
+            suggestions=suggestions
+        )
+        raise HTTPException(status_code=409, detail=conflict_response.model_dump(mode='json'))
+
+    if schedule_result and schedule_result.get("status") == "success":
+        optimized_slots = schedule_result["schedule"]
+        slots_data = [slot.model_dump() for slot in optimized_slots]
+        firebase_service.add_to_history(current_user.user_id, slots_data)
+        explanation = await generate_schedule_explanation(optimized_slots, f"deinen importierten Stundenplan ({file.filename})", profile=current_user)
+        return SchedulingResponse(schedule=optimized_slots, explanation=explanation)
+    
+    raise HTTPException(status_code=500, detail="Ein unerwarteter Fehler im Scheduler ist aufgetreten.")
+
+
 @protected_router.post("/schedule/add-with-ai", response_model=SchedulingResponse)
 async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = Depends(get_current_user)):
     """Fügt eine Aufgabe mittels KI hinzu. Erfordert Authentifizierung."""
@@ -129,7 +191,6 @@ async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = De
 
     if schedule_result and schedule_result.get("status") == "success":
         optimized_slots = schedule_result["schedule"]
-        # BUGFIX: `mode='json'` entfernt, um datetime-Objekte zu erhalten.
         slots_data = [slot.model_dump() for slot in optimized_slots]
         firebase_service.add_to_history(current_user.user_id, slots_data)
         explanation = await generate_schedule_explanation(optimized_slots, request.new_task_text, profile=current_user)
@@ -173,7 +234,6 @@ async def resolve_conflict(request: ResolveConflictRequest, current_user: UserPr
     schedule_result = generate_optimized_schedule(all_events, current_user.home_location)
     if schedule_result["status"] == "success":
         optimized_slots = schedule_result["schedule"]
-        # BUGFIX: `mode='json'` entfernt, um datetime-Objekte zu erhalten.
         slots_data = [slot.model_dump() for slot in optimized_slots]
         firebase_service.add_to_history(current_user.user_id, slots_data)
         explanation = await generate_schedule_explanation(optimized_slots, f"Konflikt gelöst: {original_req.new_task_text}", profile=current_user)
@@ -208,4 +268,3 @@ app.include_router(protected_router)
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
     uvicorn.run("main:app", host="0.0.0.0", port=port, reload=True)
-
