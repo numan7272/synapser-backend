@@ -1,7 +1,6 @@
-# LLM INTERFACE (FEATURE - NUMERISCHE ZEIT-INTELLIGENZ)
-# - KI-Prompt wurde erweitert, um eine variable Anzahl von Wochen zu erkennen (`weeks_ahead`).
-# - Die Python-Logik (`_resolve_dates_from_intent`) berechnet das Zieldatum jetzt
-#   mathematisch exakt basierend auf dem `weeks_ahead`-Wert.
+# LLM INTERFACE (INTEGRIERT - FEATURE 42 + MAIN)
+# - Kombiniert die robuste Textanalyse und Konfliktlösung aus dem Main-Branch
+#   mit der neuen Vision-Fähigkeit zum Parsen von Dateien aus Feature 42.
 
 import google.generativeai as genai
 import os
@@ -13,7 +12,7 @@ import uuid
 import logging
 from datetime import datetime, timedelta, time
 
-# Importiert für die Bildverarbeitung
+# NEU: Notwendig für die Bildverarbeitung
 import io
 from PIL import Image
 
@@ -35,7 +34,6 @@ def _resolve_dates_from_intent(intent: Dict[str, Any], is_single_event: bool) ->
     event_time = time.fromisoformat(time_str) if time_str else time(10, 0)
     weekdays = intent.get("weekdays")
     
-    # NEU: Lese den 'weeks_ahead' Wert, mit Fallbacks
     weeks_ahead = intent.get("weeks_ahead")
     if weeks_ahead is None:
         weeks_ahead = 1 if intent.get("time_period") == "next_week" else 0
@@ -43,7 +41,6 @@ def _resolve_dates_from_intent(intent: Dict[str, Any], is_single_event: bool) ->
     weekday_map = {"montag": 0, "dienstag": 1, "mittwoch": 2, "donnerstag": 3, "freitag": 4, "samstag": 5, "sonntag": 6}
 
     if weekdays:
-        # Finde den Start der Zielwoche (z.B. der Montag in 3 Wochen)
         start_of_target_week = today + timedelta(days=-today.weekday(), weeks=weeks_ahead)
         
         for day_name in weekdays:
@@ -136,9 +133,57 @@ async def parse_task_with_gemini(user_text: str, profile: UserProfile | None = N
         logging.error(f"Fehler bei der Gemini Analyse oder Datums-Auflösung: {e}\nRohe Antwort: {raw_json_text}")
         return {"success": False, "events": [], "error": str(e)}
 
+# NEUE FUNKTION AUS FEATURE-BRANCH
 async def parse_schedule_from_file(file_contents: bytes) -> List[Event]:
-    # Placeholder
-    return []
+    """
+    Nutzt das Gemini Vision-Modell, um Termine aus einer Bild-Datei zu extrahieren.
+    """
+    model = genai.GenerativeModel('gemini-2.5-flash')
+
+    try:
+        image = Image.open(io.BytesIO(file_contents))
+
+        # Ermittle das Datum des nächsten Montags
+        today = datetime.now()
+        next_monday = today + timedelta(days=(7 - today.weekday()))
+
+        system_prompt = f"""
+        Du bist ein OCR-Spezialist. Deine Aufgabe ist es, aus dem folgenden Bild eines Stundenplans
+        alle Termine zu extrahieren und sie in eine JSON-Liste von Event-Objekten umzuwandeln.
+        Ignoriere leere Zellen. Konzentriere dich nur auf die Einträge mit Inhalt.
+        Das heutige Datum ist {today.strftime('%Y-%m-%d')}. Die Woche des Stundenplans beginnt am kommenden Montag, dem {next_monday.strftime('%Y-%m-%d')}.
+
+        **STRUKTUR:**
+        - `name` (string): Der Name des Fachs oder der Vorlesung.
+        - `type` (string): Setze dies immer auf 'fixed_appointment'.
+        - `duration_minutes` (integer): Die Dauer des Termins in Minuten.
+        - `fixed_start_time` (string): Die exakte Startzeit im Format 'YYYY-MM-DDTHH:MM:SS'. Nutze die Daten der kommenden Woche beginnend mit dem {next_monday.strftime('%Y-%m-%d')}.
+        - `priority` (integer): Setze dies immer auf 1 (höchste Priorität).
+        - `required_location` (string | null): Der Raum oder Ort, falls angegeben.
+
+        Gib NUR die JSON-Liste zurück.
+        """
+
+        response = await model.generate_content_async([system_prompt, image])
+        
+        raw_json_text = response.text.strip().replace("```json", "").replace("```", "")
+        parsed_json = json.loads(raw_json_text)
+        
+        events = []
+        if not isinstance(parsed_json, list): parsed_json = [parsed_json]
+
+        for item in parsed_json:
+            # Füge eine zufällige ID hinzu, falls keine vorhanden ist
+            item['id'] = str(item.get('id', f"ocr-event-{uuid.uuid4()}"))
+            events.append(Event(**item))
+        
+        logging.info(f"KI hat {len(events)} Termine aus der Datei extrahiert.")
+        return events
+
+    except Exception as e:
+        logging.error(f"Fehler bei der Analyse der Stundenplan-Datei: {e}")
+        return []
+
 
 async def generate_schedule_explanation(schedule: List[ScheduledSlot], user_request: str = "", profile: UserProfile | None = None) -> str:
     model = genai.GenerativeModel('gemini-2.5-flash')
@@ -194,4 +239,3 @@ async def generate_conflict_resolution_suggestions(conflicting_events: List[Even
                 payload={}
             )
         ]
-

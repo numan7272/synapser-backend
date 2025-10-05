@@ -1,6 +1,7 @@
 # MODELS (FEATURE 80 - PREDICTIVE ENGINE)
 # - Fügt Modelle für `ProactiveSuggestion` und `SuggestionResponse` hinzu,
 #   um proaktive Vorschläge an das Frontend zu senden.
+# - Enthält alle Modelle, die für die integrierte Main-API benötigt werden.
 
 from pydantic import BaseModel, Field, EmailStr
 from datetime import datetime, date
@@ -156,4 +157,3 @@ class SuggestionResponse(BaseModel):
     Die API-Antwort für den /suggestions Endpunkt.
     """
     suggestions: List[ProactiveSuggestion]
-

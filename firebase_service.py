@@ -28,10 +28,12 @@ try:
     if not firebase_admin._apps: # Verhindert Re-Initialisierung
         if ENV_MODE == "local":
             logging.warning("Firebase Admin SDK wird im LOKALEN Modus initialisiert.")
+            # Stellen Sie sicher, dass der Pfad zur Service-Account-Datei korrekt ist
             cred = credentials.Certificate("synapser-firebase-adminsdk.json")
             firebase_admin.initialize_app(cred)
         else:
             logging.warning("Firebase Admin SDK wird im PRODUKTIONS-Modus initialisiert.")
+            # Im Produktionsmodus (z.B. Google Cloud Run) wird die Konfiguration automatisch erkannt
             firebase_admin.initialize_app()
 
     db = firestore.client()
@@ -78,6 +80,7 @@ def add_to_history(user_id: str, schedule_slots: list):
         history_ref = db.collection("users").document(user_id).collection("history")
         for slot in schedule_slots:
             slot_with_timestamp = slot.copy()
+            # Firestore speichert Timestamps am besten als native datetime-Objekte
             slot_with_timestamp['saved_at'] = datetime.now(timezone.utc)
             history_ref.add(slot_with_timestamp)
         logging.info(f"{len(schedule_slots)} Einträge zur Historie von Nutzer '{user_id}' hinzugefügt.")
@@ -100,16 +103,16 @@ def get_user_history(user_id: str, days: int = 90) -> list:
             db.collection("users")
             .document(user_id)
             .collection("history")
-            # KORREKTUR: Umstellung auf die moderne Keyword-Syntax
+            # KORREKTUR: Umstellung auf die moderne Keyword-Syntax für "where"-Filter
             .where(field_path="start_time", op_string=">=", value=cutoff_date)
             .order_by("start_time")
-            .stream() # .get() ist hier besser geeignet für eine einmalige Abfrage
+            .stream()
         )
 
         history_list = []
         for doc in history_ref:
             data = doc.to_dict()
-            # Manuelle Konvertierung der Timestamp-Felder
+            # Manuelle Konvertierung der Timestamp-Felder, falls nötig
             if 'start_time' in data and not isinstance(data['start_time'], datetime):
                 data['start_time'] = data['start_time'].replace(tzinfo=timezone.utc)
             if 'end_time' in data and not isinstance(data['end_time'], datetime):
