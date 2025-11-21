@@ -1,29 +1,29 @@
-# MAIN API (INTEGRIERT - FEATURE 42 + MAIN)
-# - Fügt den neuen, authentifizierten Endpunkt `/schedule/import-file` hinzu.
-# - Nutzt das robuste Konfliktmanagement des Main-Branches auch für importierte Termine.
-# - Integriert die Logik nahtlos in die bestehende `protected_router`-Struktur.
+# MAIN API (ASYNC FIX - FINAL)
+# - Korrigiert fehlende 'await' Aufrufe beim Scheduler.
+# - Bereinigt Einrückungen und Imports.
 
 import logging
 import os
 import uvicorn
-import json # NEU
-from fastapi import FastAPI, HTTPException, Depends, APIRouter, File, UploadFile, Form # NEU
+import json
+from fastapi import FastAPI, HTTPException, Depends, APIRouter, File, UploadFile, Form
 from fastapi.security import OAuth2PasswordRequestForm
 from typing import List
 from datetime import datetime
 
 # Importiere alle Modelle
 from models import (
-    Event, # NEU
+    Event,
     SchedulingRequest, SchedulingResponse, UserCreate, UserProfile, Token, OnboardingRequest, UserInDB,
     SchedulingConflictResponse, ConflictInfo, ResolutionSuggestion, ResolveConflictRequest, TaskType,
     SuggestionResponse
 )
 # Importiere alle Services
-from scheduler import generate_optimized_schedule
+# WICHTIG: Der Scheduler muss in scheduler.py als 'async def' definiert sein!
+from scheduler import generate_optimized_schedule 
 from llm_interface import (
     parse_task_with_gemini, generate_schedule_explanation, generate_conflict_resolution_suggestions,
-    parse_schedule_from_file # NEU
+    parse_schedule_from_file
 )
 import firebase_service
 from suggestion_service import generate_proactive_suggestions
@@ -93,7 +93,7 @@ async def submit_onboarding(request: OnboardingRequest, current_user: UserProfil
         del user_data["hashed_password"]
     return UserProfile(**user_data)
 
-# NEUER ENDPUNKT AUS FEATURE-BRANCH, ADAPTIERT FÜR AUTHENTIFIZIERUNG
+# NEUER ENDPUNKT AUS FEATURE-BRANCH
 @protected_router.post("/schedule/import-file", response_model=SchedulingResponse)
 async def import_schedule_file(
     current_events_str: str = Form("[]", description="Ein JSON-String von bereits im Frontend vorhandenen Events."),
@@ -102,8 +102,7 @@ async def import_schedule_file(
 ):
     """
     Analysiert eine hochgeladene Stundenplan-Datei (z.B. Bild), extrahiert die Termine
-    und plant sie in der kommenden Woche, wobei bereits existierende Termine
-    berücksichtigt werden.
+    und plant sie in der kommenden Woche.
     """
     logger.info(f"Stundenplan-Upload für Nutzer {current_user.user_id} erhalten: {file.filename}")
     
@@ -120,11 +119,12 @@ async def import_schedule_file(
         raise HTTPException(status_code=400, detail="Ungültiges JSON-Format für 'current_events_str'.")
 
     all_events = current_events + extracted_events
-    schedule_result = generate_optimized_schedule(all_events, current_user.home_location)
+    
+    # FIX: await hinzugefügt
+    schedule_result = await generate_optimized_schedule(all_events, current_user.home_location)
 
     if schedule_result and schedule_result.get("status") == "conflict":
         conflicting_events = schedule_result["conflicting_events"]
-        # Erstelle eine allgemeine Anfrage für die Konfliktlösung
         import_request_text = f"Import von {len(extracted_events)} Terminen aus {file.filename}"
         suggestions = await generate_conflict_resolution_suggestions(
             conflicting_events=conflicting_events,
@@ -169,7 +169,8 @@ async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = De
     newly_parsed_events = parsing_result["events"]
     all_events = request.current_events + newly_parsed_events
     
-    schedule_result = generate_optimized_schedule(all_events, current_user.home_location)
+    # FIX: await hinzugefügt
+    schedule_result = await generate_optimized_schedule(all_events, current_user.home_location)
 
     if schedule_result and schedule_result.get("status") == "conflict":
         conflicting_events = schedule_result["conflicting_events"]
@@ -231,7 +232,9 @@ async def resolve_conflict(request: ResolveConflictRequest, current_user: UserPr
     else:
         raise HTTPException(status_code=400, detail=f"Aktion '{suggestion.action}' wird nicht unterstützt.")
 
-    schedule_result = generate_optimized_schedule(all_events, current_user.home_location)
+    # FIX: await hinzugefügt
+    schedule_result = await generate_optimized_schedule(all_events, current_user.home_location)
+    
     if schedule_result["status"] == "success":
         optimized_slots = schedule_result["schedule"]
         slots_data = [slot.model_dump() for slot in optimized_slots]
@@ -264,7 +267,6 @@ async def read_users_me(current_user: UserProfile = Depends(get_current_user)):
 app.include_router(auth_router)
 app.include_router(protected_router)
 
-# --- FÜR CLOUD-READY DEPLOYMENT ---
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
     uvicorn.run("main:app", host="0.0.0.0", port=port, reload=True)
