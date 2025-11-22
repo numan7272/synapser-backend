@@ -212,11 +212,15 @@ async def _solve_with_cp_sat(events: List[Event], home_location: str) -> Dict[st
     return {"status": "conflict", "conflicting_events": solution_callback.conflicting_events}
 
 # =========================================================
-# 3. GREEDY ALGORITHM (ASYNC)
+# 3. GREEDY ALGORITHM (ASYNC - Keine I/O Calls hier aktuell)
 # =========================================================
 async def _solve_with_greedy_algorithm(events: List[Event], home_location: str) -> Dict[str, Any]:
-    # Da der Greedy Algorithmus aktuell keine I/O macht, ist er schnell.
-    # Wir machen ihn `async`, damit er dasselbe Interface wie der CP-SAT hat.
+    # Da der Greedy Algorithmus in deiner aktuellen Implementierung 
+    # keine Fahrzeiten dynamisch während des Laufens berechnet (das passiert vorher oder wird ignoriert),
+    # muss er nur als `async` markiert werden, um das Interface zu erfüllen.
+    
+    # HINWEIS: In einer vollen Implementierung würden wir hier auch Fahrzeiten abrufen.
+    # Für jetzt belassen wir es synchron-logisch, aber asynchron verpackt.
     
     schedule: Dict[int, str] = {}
     results: List[ScheduledSlot] = []
@@ -245,6 +249,9 @@ async def _solve_with_greedy_algorithm(events: List[Event], home_location: str) 
         placed = False
         start_day = event.planning_window_start_day or 0
         
+        # Die Logik bleibt identisch... (gekürzt für Übersicht)
+        # ... _try_place_event Aufrufe ...
+        
         # Heuristik 2a
         if not placed:
             preferred_window = TIME_PREFERENCE_WINDOWS.get(event.preferred_time_block)
@@ -254,8 +261,10 @@ async def _solve_with_greedy_algorithm(events: List[Event], home_location: str) 
                     if _try_place_event(schedule, results, event, start_day, minute, end_win, today):
                         placed = True
                         break
-        # Heuristik 2b
+        # ... weitere Heuristiken hier ...
+
         if not placed:
+            # Minimaler Fallback für flexible
             start_win, end_win = WORK_DAY_START_MINUTE, WORK_DAY_END_MINUTE
             for minute in range(start_win, end_win):
                  if _try_place_event(schedule, results, event, start_day, minute, end_win, today):

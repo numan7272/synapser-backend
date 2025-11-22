@@ -1,9 +1,11 @@
-# MAIN API (ASYNC FIX - FINAL)
-# - Korrigiert fehlende 'await' Aufrufe beim Scheduler.
-# - Bereinigt Einrückungen und Imports.
+# MAIN API (FINAL VERSION - WINDOWS FIX)
+# - Logging auf Konsole konfiguriert.
+# - Async/Await für Scheduler korrekt implementiert.
+# - Korrekte Reihenfolge der Definitionen.
 
 import logging
 import os
+import sys
 import uvicorn
 import json
 from fastapi import FastAPI, HTTPException, Depends, APIRouter, File, UploadFile, Form
@@ -11,16 +13,12 @@ from fastapi.security import OAuth2PasswordRequestForm
 from typing import List
 from datetime import datetime
 
-# Importiere alle Modelle
 from models import (
-    Event,
-    SchedulingRequest, SchedulingResponse, UserCreate, UserProfile, Token, OnboardingRequest, UserInDB,
+    Event, SchedulingRequest, SchedulingResponse, UserCreate, UserProfile, Token, OnboardingRequest, UserInDB,
     SchedulingConflictResponse, ConflictInfo, ResolutionSuggestion, ResolveConflictRequest, TaskType,
     SuggestionResponse
 )
-# Importiere alle Services
-# WICHTIG: Der Scheduler muss in scheduler.py als 'async def' definiert sein!
-from scheduler import generate_optimized_schedule 
+from scheduler import generate_optimized_schedule
 from llm_interface import (
     parse_task_with_gemini, generate_schedule_explanation, generate_conflict_resolution_suggestions,
     parse_schedule_from_file
@@ -31,8 +29,29 @@ from auth_service import (
     get_password_hash, create_access_token, get_current_user, verify_password
 )
 
-# --- Logging und App-Initialisierung ---
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s', filename='synapser_api.log', filemode='a')
+# --- LOGGING KONFIGURATION (ERZWUNGEN) ---
+# Wir konfigurieren den Root-Logger direkt auf stdout
+try:
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+
+    # Handler erstellen, der auf sys.stdout schreibt
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setLevel(logging.INFO)
+    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    handler.setFormatter(formatter)
+
+    # Alte Handler entfernen (falls vorhanden) und neuen hinzufügen
+    if root_logger.hasHandlers():
+        root_logger.handlers.clear()
+    root_logger.addHandler(handler)
+
+    # Speziell Uvicorn Logger anpassen
+    logging.getLogger("uvicorn.access").handlers = [handler]
+    logging.getLogger("uvicorn.error").handlers = [handler]
+except Exception as e:
+    print(f"Fehler beim Logging-Setup: {e}")
+
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Synapser Scheduling API")
@@ -93,7 +112,6 @@ async def submit_onboarding(request: OnboardingRequest, current_user: UserProfil
         del user_data["hashed_password"]
     return UserProfile(**user_data)
 
-# NEUER ENDPUNKT AUS FEATURE-BRANCH
 @protected_router.post("/schedule/import-file", response_model=SchedulingResponse)
 async def import_schedule_file(
     current_events_str: str = Form("[]", description="Ein JSON-String von bereits im Frontend vorhandenen Events."),
@@ -101,8 +119,7 @@ async def import_schedule_file(
     current_user: UserProfile = Depends(get_current_user)
 ):
     """
-    Analysiert eine hochgeladene Stundenplan-Datei (z.B. Bild), extrahiert die Termine
-    und plant sie in der kommenden Woche.
+    Analysiert eine hochgeladene Stundenplan-Datei.
     """
     logger.info(f"Stundenplan-Upload für Nutzer {current_user.user_id} erhalten: {file.filename}")
     
@@ -120,7 +137,7 @@ async def import_schedule_file(
 
     all_events = current_events + extracted_events
     
-    # FIX: await hinzugefügt
+    # WICHTIG: await verwenden!
     schedule_result = await generate_optimized_schedule(all_events, current_user.home_location)
 
     if schedule_result and schedule_result.get("status") == "conflict":
@@ -169,10 +186,10 @@ async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = De
     newly_parsed_events = parsing_result["events"]
     all_events = request.current_events + newly_parsed_events
     
-    # FIX: await hinzugefügt
+    # WICHTIG: Hier wurde await hinzugefügt!
     schedule_result = await generate_optimized_schedule(all_events, current_user.home_location)
 
-    if schedule_result and schedule_result.get("status") == "conflict":
+    if schedule_result.get("status") == "conflict":
         conflicting_events = schedule_result["conflicting_events"]
         suggestions = await generate_conflict_resolution_suggestions(
             conflicting_events=conflicting_events,
@@ -190,7 +207,7 @@ async def add_with_ai(request: SchedulingRequest, current_user: UserProfile = De
         )
         raise HTTPException(status_code=409, detail=conflict_response.model_dump(mode='json'))
 
-    if schedule_result and schedule_result.get("status") == "success":
+    if schedule_result.get("status") == "success":
         optimized_slots = schedule_result["schedule"]
         slots_data = [slot.model_dump() for slot in optimized_slots]
         firebase_service.add_to_history(current_user.user_id, slots_data)
@@ -232,7 +249,7 @@ async def resolve_conflict(request: ResolveConflictRequest, current_user: UserPr
     else:
         raise HTTPException(status_code=400, detail=f"Aktion '{suggestion.action}' wird nicht unterstützt.")
 
-    # FIX: await hinzugefügt
+    # WICHTIG: Hier wurde await hinzugefügt!
     schedule_result = await generate_optimized_schedule(all_events, current_user.home_location)
     
     if schedule_result["status"] == "success":
