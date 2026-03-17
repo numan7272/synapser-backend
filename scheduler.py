@@ -38,11 +38,10 @@ class UnsatisfiableSolutionCallback(cp_model.CpSolverSolutionCallback):
         self.conflicting_events: List[Event] = []
 
     def on_solution_callback(self): pass
-    def OnSolutionCallback(self): pass
 
-    def Stop(self):
-        if self.Response().status == cp_model.INFEASIBLE:
-            self.conflicting_events = [e for e in self._all_events if e.type == TaskType.APPOINTMENT]
+    def mark_infeasible(self):
+        """Wird nach dem Solve aufgerufen, wenn der Status INFEASIBLE ist."""
+        self.conflicting_events = [e for e in self._all_events if e.type == TaskType.APPOINTMENT]
 
 def _try_place_event(schedule: Dict[int, str], results: List[ScheduledSlot], event: Event, day_offset: int, minute: int, end_window_minute: int, today: datetime.date) -> bool:
     """Hilfsfunktion zur Platzierung eines Events im Greedy-Algorithmus."""
@@ -202,6 +201,7 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> Dict[str, Any
         return {"status": "success", "schedule": results}
     
     logging.error(f"CP-SAT Wochen-Solver konnte keine Lösung finden: Status {solver.StatusName(status)}")
+    solution_callback.mark_infeasible()
     return {"status": "conflict", "conflicting_events": solution_callback.conflicting_events}
 
 # =========================================================

@@ -1,13 +1,20 @@
-Ignoriere das virtuelle Environment
+# Virtuelle Environments
 .venv/
 venv/
 
-Ignoriere Python Cache-Dateien
-pycache/
+# Python Cache
+__pycache__/
 *.pyc
 
-Ignoriere Git-Verzeichnis
+# Git
 .git/
 
-Ignoriere lokale Konfigurationsdateien
+# Lokale Konfiguration & Secrets
 .env
+synapser-firebase-adminsdk.json
+
+# Testdaten
+stundenplan.png
+
+# Logs
+*.log
