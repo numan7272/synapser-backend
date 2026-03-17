@@ -90,7 +90,8 @@ def generate_optimized_schedule(events: List[Event], home_location: str) -> Dict
         if is_valid and event.is_weather_dependent and event.required_location and event.fixed_start_time:
             time_delta_days = (event.fixed_start_time.date() - today).days
             if 0 <= time_delta_days < WEATHER_FORECAST_HORIZON_DAYS:
-                if is_bad_weather_forecasted(event.required_location, event.fixed_start_time.date()):
+                coords = get_coordinates(event.required_location)
+                if coords and is_bad_weather_forecasted(coords["lat"], coords["lng"], event.fixed_start_time.date()):
                     logging.warning(f"Wetterabhängige Aufgabe '{event.name}' wird wegen schlechter Vorhersage übersprungen.")
                     is_valid = False
         
@@ -100,11 +101,11 @@ def generate_optimized_schedule(events: List[Event], home_location: str) -> Dict
     if not filtered_events:
         return {"status": "success", "schedule": []}
 
-    if len(filtered_events) > HYBRID_THRESHOLD:
-        logging.info(f"Komplexe Anfrage ({len(filtered_events)} Events). Nutze präzisen CP-SAT Solver.")
+    if len(filtered_events) <= HYBRID_THRESHOLD:
+        logging.info(f"Überschaubare Anfrage ({len(filtered_events)} Events). Nutze präzisen CP-SAT Solver.")
         return _solve_with_cp_sat(filtered_events, home_location)
     else:
-        logging.info(f"Einfache Anfrage ({len(filtered_events)} Events). Nutze schnellen, intelligenten Greedy-Algorithmus.")
+        logging.info(f"Komplexe Anfrage ({len(filtered_events)} Events). Nutze schnellen Greedy-Algorithmus für Performance.")
         return _solve_with_greedy_algorithm(filtered_events, home_location)
 
 # =========================================================
@@ -119,14 +120,14 @@ def _solve_with_cp_sat(events: List[Event], home_location: str) -> Dict[str, Any
         all_events_with_drives.append(event)
         if event.required_location and get_coordinates(event.required_location) and event.required_location.lower() != home_location.lower():
             mode = event.transportation_mode.value if event.transportation_mode else TransportationMode.DRIVING.value
-            travel_to_minutes = get_travel_time_minutes(home_location, event.required_location, mode=mode)
-            if travel_to_minutes:
-                drive_to = Event(id=f"drive_to_{event.id}", name=f"Fahrt zu: {event.name}", type=TaskType.DRIVING, duration_minutes=travel_to_minutes, priority=1)
+            travel_to_result = get_travel_time_minutes(home_location, event.required_location, mode=mode)
+            if travel_to_result:
+                drive_to = Event(id=f"drive_to_{event.id}", name=f"Fahrt zu: {event.name}", type=TaskType.DRIVING, duration_minutes=travel_to_result["duration"], priority=1)
                 all_events_with_drives.append(drive_to)
                 drive_to_event_map[drive_to.id] = event.id
-            travel_from_minutes = get_travel_time_minutes(event.required_location, home_location, mode=mode)
-            if travel_from_minutes:
-                drive_from = Event(id=f"drive_from_{event.id}", name=f"Rückfahrt von: {event.name}", type=TaskType.DRIVING, duration_minutes=travel_from_minutes, priority=1)
+            travel_from_result = get_travel_time_minutes(event.required_location, home_location, mode=mode)
+            if travel_from_result:
+                drive_from = Event(id=f"drive_from_{event.id}", name=f"Rückfahrt von: {event.name}", type=TaskType.DRIVING, duration_minutes=travel_from_result["duration"], priority=1)
                 all_events_with_drives.append(drive_from)
                 drive_from_event_map[drive_from.id] = event.id
 
