@@ -1,3 +1,6 @@
+🚧 Status: Work in Progress. I am currently refining the CP-SAT solver logic and implementing new features.
+
+
 Synapser Backend - Intelligenter Tagesplaner v2.0.0
 Willkommen zum Backend von Synapser, einem intelligenten Tagesplanungs-Assistenten. Dieses Projekt kombiniert mathematische Optimierung mit künstlicher Intelligenz, um dynamische, realitätsnahe und personalisierte Tagespläne zu erstellen.
 
